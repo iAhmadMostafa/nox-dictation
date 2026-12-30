@@ -171,6 +171,16 @@ pub fn look(bring: bool, tell: impl Fn(Told)) {
     .unwrap_or_else(Told::Failed));
 }
 
+/// The setup file of the last update has done its work.
+pub fn tidy() {
+    for e in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("nox-dictation-") && e.path().join(SETUP).is_file() {
+            let _ = std::fs::remove_file(e.path().join(SETUP));
+            let _ = std::fs::remove_dir(e.path());
+        }
+    }
+}
+
 /// Days since 1970, to know when it was last asked.
 fn today() -> u32 {
     (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) / 86400) as u32

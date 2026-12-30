@@ -743,6 +743,7 @@ unsafe extern "system" fn core_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 }
             }
             WEEK => {
+                std::thread::spawn(update::tidy);
                 a.timer(WEEK, 6 * 3_600_000);
                 if kept::looks() && update::a_week_has_passed() {
                     a.update(false);
