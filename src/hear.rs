@@ -11,6 +11,10 @@ use tinyasr::{Models, Transcription, lid};
 /// Five seconds, the step a recording is read in.
 pub const BIT: usize = 5 * 16_000;
 
+/// A rest between two stretches, and the least speech a language is told from.
+const GAP: usize = 16_000 * 4 / 10;
+const TELLS: usize = 16_000 * 12 / 10;
+
 pub struct Engine {
     dir: PathBuf,
     models: Vec<OnceCell<Models>>,
@@ -89,12 +93,52 @@ impl Engine {
         self.which().and_then(|m| m.speech_ranges(pcm)).unwrap_or_default()
     }
 
-    /// Something short, said just now. Whole, at once: given in parts, the engine can lose the first word.
-    pub fn clip(&self, pcm: &[f32], lang: Option<Lang>) -> Result<(String, Lang), String> {
-        let lang = lang.unwrap_or_else(|| self.spoken(pcm));
-        let mut p = self.paper(lang)?;
-        p.push(pcm);
-        Ok((p.end().0, lang))
+    /// Arabic, then English, then Arabic: which stretches are in which. One stretch when it is all in one language, so that nothing
+    /// said in one language is ever cut.
+    fn stretches(&self, pcm: &[f32]) -> Vec<(usize, usize, Lang)> {
+        let whole = |l| vec![(0, pcm.len(), l)];
+        // What is said between two rests; what is too short to tell a language from goes with the one before it.
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for (from, to) in self.speech(pcm) {
+            match parts.last_mut() {
+                Some(p) if from - p.1 < GAP || to - from < TELLS || p.1 - p.0 < TELLS => p.1 = to,
+                _ => parts.push((from, to)),
+            }
+        }
+        if parts.len() < 2 {
+            return whole(self.spoken(pcm));
+        }
+        let mut all: Vec<(usize, usize, Lang)> = Vec::new();
+        for (from, to) in parts {
+            let l = self.spoken(&pcm[from..to]);
+            match all.last_mut() {
+                Some(p) if p.2 == l => p.1 = to,
+                _ => all.push((from, to, l)),
+            }
+        }
+        if let [one] = all[..] {
+            return whole(one.2);
+        }
+        // Cut in the middle of each rest, so that no word loses its end.
+        let cuts: Vec<usize> = all.windows(2).map(|w| (w[0].1 + w[1].0) / 2).collect();
+        let n = all.len();
+        all.iter().enumerate().map(|(i, p)| (if i == 0 { 0 } else { cuts[i - 1] }, if i + 1 == n { pcm.len() } else { cuts[i] }, p.2)).collect()
+    }
+
+    /// Something short, said just now, in each language it was said in. Each stretch whole, at once: given in parts, the engine
+    /// can lose the first word.
+    pub fn clip(&self, pcm: &[f32], lang: Option<Lang>) -> Result<Vec<(String, Lang)>, String> {
+        let parts = lang.map_or_else(|| self.stretches(pcm), |l| vec![(0, pcm.len(), l)]);
+        let mut all = Vec::new();
+        for (from, to, l) in parts {
+            let mut p = self.paper(l)?;
+            p.push(&pcm[from..to]);
+            let s = p.end().0.trim().to_string();
+            if !s.is_empty() {
+                all.push((s, l));
+            }
+        }
+        Ok(all)
     }
 
     pub fn paper(&self, lang: Lang) -> Result<Paper<'_>, String> {

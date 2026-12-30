@@ -335,14 +335,20 @@ impl Face {
         } else if !note.is_empty() {
             y.draw.push(Draw::Text(note.clone(), NOTE, b, l.blue, Side::Start, false));
         } else {
-            y.text(t("سجّل ملاحظة هنا، ثم انسخها أو احفظها.", "Record a note here, then copy or save it."), NOTE, b);
+            // Both languages are understood, one after the other; this is said where somebody is about to speak.
+            let words = if a.wants.get() && turn::here(&tongues::folder()) {
+                t("تحدّث بالعربية أو الإنجليزية، والنص بالإنجليزية.", "Speak Arabic or English. The text is English.")
+            } else {
+                t("تحدّث بالعربية أو الإنجليزية، أو بدّل بينهما.", "Speak Arabic or English, or switch between them.")
+            };
+            y.text(words, NOTE, b);
         }
         let word = t("تسجيل", "Record");
         let bw = y.room(word) + s(20.0);
         let r = y.at(x, s(108.0), bw, s(40.0));
         y.touch(RECORD, Kind::Record, word, r, false, l.page).name = t("تسجيل ملاحظة صوتية", "Record a voice note").into();
         let english = a.wants.get() && turn::here(&tongues::folder());
-        y.few(x + bw + s(10.0), s(108.0), t("لغة النص", "Text language"), &[(AS_SAID, t("كما قيل", "As spoken"), !english), (IN_ENGLISH, t("بالإنجليزية", "In English"), english)]);
+        y.few(x + bw + s(10.0), s(108.0), t("لغة النص", "Text language"), &[(AS_SAID, t("كما قيل", "As spoken"), !english), (IN_ENGLISH, t("مترجم", "Translated"), english)]);
 
         // Into any other program
         let mut top = s(184.0);
@@ -352,8 +358,8 @@ impl Face {
         let (own, second) = (a.trigger.get().name(), a.english.get().name());
         let twice = format!("{own} ×2");
         let rows = [
-            (&own, t("اضغط مطوّلًا وتحدّث ليُكتب النص", "Hold and speak to type"), false),
-            (&second, t("اضغط مطوّلًا وتحدّث ليُكتب بالإنجليزية", "Hold, speak Arabic, get English"), true),
+            (&own, t("اضغط مطوّلًا وتحدّث ليُكتب كما قيل", "Hold and speak to type what you say"), false),
+            (&second, t("تحدّث بأي من اللغتين ليُكتب بالإنجليزية", "Speak either language to get English"), true),
             (&twice, t("ضغطتان لتسجيل متواصل دون ضغط", "Press twice to go hands-free"), false),
         ];
         let col = rows.iter().map(|r| wide(r.0, TAG)).max().unwrap_or(0) + s(18.0) + s(14.0);
@@ -439,7 +445,7 @@ impl Face {
         let still = !p.busy && p.turning.is_none();
         let mut end = 0;
         if still && p.arabic() {
-            let all = [(ORIGINAL, t("الأصل", "Original"), !p.side), (TURNED, t("الإنجليزية", "English"), p.side)];
+            let all = [(ORIGINAL, t("الأصل", "Original"), !p.side), (TURNED, t("مترجم", "Translated"), p.side)];
             end = Lay::few_room(&all);
             y.few(y.w - pad - end, s(18.0), t("النص المعروض", "Text shown"), &all);
         }
@@ -504,7 +510,7 @@ impl Face {
         // The two keys
         for (id, second, name, under, key) in [
             (KEY, false, t("مفتاح الإملاء", "Dictation key"), t("اضغط مطوّلًا وتحدّث", "Hold and speak"), a.trigger.get()),
-            (SECOND, true, t("مفتاح الترجمة", "Translation key"), t("اضغط مطوّلًا للكتابة بالإنجليزية", "Hold, speak Arabic, get English"), a.english.get()),
+            (SECOND, true, t("مفتاح الترجمة", "Translation key"), t("اضغط مطوّلًا للكتابة بالإنجليزية", "Hold to type in English"), a.english.get()),
         ] {
             let choosing = a.choosing.get() && a.second.get() == second;
             let word = if choosing { t("إلغاء", "Cancel") } else { t("تغيير", "Change") };
@@ -572,7 +578,7 @@ impl Face {
         let hears = kept::lang();
         let mut top = s(78.0);
         for (id, name, under, word) in [
-            (HEARS, t("لغة التحدّث", "Spoken language"), t("الوضع التلقائي يتعرّف على اللغة من الصوت", "Automatic detects the language as you speak"), hears.map_or(t("تلقائي", "Automatic"), Lang::name)),
+            (HEARS, t("لغة التحدّث", "Spoken language"), t("التلقائي يفهم التبديل بين اللغات", "Automatic follows you between languages"), hears.map_or(t("تلقائي", "Automatic"), Lang::name)),
         ] {
             y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
             let bw = y.room(word) + s(16.0);

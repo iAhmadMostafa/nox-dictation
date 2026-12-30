@@ -57,7 +57,7 @@ fn main() {
             Ok(pcm) => {
                 let t = Instant::now();
                 let r = e.clip(&pcm, None);
-                println!("{name} | {:.1} s in {} ms | {:?}", pcm.len() as f32 / 16000.0, t.elapsed().as_millis(), r.map(|r| (r.0, r.1.it().code)));
+                println!("{name} | {:.1} s in {} ms | {:?}", pcm.len() as f32 / 16000.0, t.elapsed().as_millis(), r.map(|r| r.into_iter().map(|p| (p.0, p.1.it().code)).collect::<Vec<_>>()));
             }
         }
     }

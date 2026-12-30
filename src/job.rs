@@ -79,11 +79,7 @@ fn said(e: &Engine, free: &mut Option<Free>, a: Ask, tell: &dyn Fn(Told)) {
         Ask::Wake(turn) => {
             e.wake(turn);
         }
-        Ask::Clip(pcm, l, turn) => tell(Told::Clip(e.clip(&floats(&pcm), l).and_then(|(s, l)| match (turn && l == ARABIC && !s.trim().is_empty()).then(|| e.turner()).flatten() {
-            Some(t) => Ok(t.turn(&s)),
-            None if turn && l == ARABIC && !s.trim().is_empty() => Err("no translation".into()),
-            None => Ok((s, true)),
-        }))),
+        Ask::Clip(pcm, l, turn) => tell(Told::Clip(e.clip(&floats(&pcm), l).and_then(|parts| written(e, &parts, turn)))),
         Ask::Free { lang, turn, patience } => *free = Some(Free { lang, turn, patience: patience * SECOND, pcm: Vec::new(), looked: 0, still: 0 }),
         Ask::Turn(s) => match e.turner() {
             Some(t) => tell(Told::Turned(Ok((1.0, t.turn_by_part(&s, &|d, s| tell(Told::Turned(Ok((d, s.into()))))))))),
@@ -106,6 +102,22 @@ fn said(e: &Engine, free: &mut Option<Free>, a: Ask, tell: &dyn Fn(Told)) {
         }
         _ => {}
     }
+}
+
+/// What was said, one stretch after another; with `turn`, the Arabic of it in English and the rest as it was. And whether every
+/// hour is still there.
+fn written(e: &Engine, parts: &[(String, Lang)], turn: bool) -> Result<(String, bool), String> {
+    let (mut out, mut sure) = (Vec::new(), true);
+    for (s, l) in parts {
+        if turn && *l == ARABIC {
+            let (s, whole) = e.turner().ok_or("no translation")?.turn(s);
+            sure &= whole;
+            out.push(s);
+        } else {
+            out.push(s.clone());
+        }
+    }
+    Ok((out.join(" "), sure))
 }
 
 fn floats(pcm: &[i16]) -> Vec<f32> {
@@ -168,10 +180,12 @@ impl Free {
         let pcm = std::mem::take(&mut self.pcm);
         self.looked = 0;
         if pcm.len() > SECOND * 3 / 10 && !e.speech(&pcm).is_empty() {
-            if let Ok((s, l)) = e.clip(&pcm, self.lang) {
-                if !s.trim().is_empty() {
-                    let english = (self.turn && l == ARABIC).then(|| e.turner().map(|t| t.turn(s.trim()).0)).flatten();
-                    tell(Told::Said(s.trim().into(), english));
+            if let Ok(parts) = e.clip(&pcm, self.lang) {
+                if let Ok((s, _)) = written(e, &parts, false) {
+                    if !s.is_empty() {
+                        let english = if self.turn { written(e, &parts, true).ok().map(|w| w.0) } else { None };
+                        tell(Told::Said(s, english));
+                    }
                 }
             }
         }
