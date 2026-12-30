@@ -52,6 +52,14 @@ impl Ball {
         b
     }
 
+    /// Away, unless it is already on its way after the last words.
+    pub fn rest(&self) {
+        let done = self.d.borrow().as_ref().is_some_and(|d| d.moment.state == State::Done);
+        if !done {
+            self.set(State::Away);
+        }
+    }
+
     pub fn set(&self, s: State) {
         let begins = {
             let mut d = self.d.borrow_mut();

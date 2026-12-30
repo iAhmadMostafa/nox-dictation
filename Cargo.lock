@@ -19,16 +19,21 @@ dependencies = [
 
 [[package]]
 name = "nox-dictation"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "miniz_oxide",
  "tinyasr",
+ "tinytranslate",
  "windows-sys",
 ]
 
 [[package]]
 name = "tinyasr"
 version = "0.1.0"
+
+[[package]]
+name = "tinytranslate"
+version = "0.2.0"
 
 [[package]]
 name = "windows-link"

@@ -22,14 +22,17 @@ pub struct Mic {
     hears: JoinHandle<Vec<i16>>,
 }
 
+/// Where the sound goes as it comes, when it is not to be kept until the end.
+pub type To = Box<dyn Fn(Vec<i16>) + Send>;
+
 impl Mic {
     /// Opens on a thread of its own: Windows takes from a tenth of a second to a half. `said` stands in for a voice in tests.
-    pub fn open(said: Option<Arc<Vec<i16>>>) -> Mic {
+    pub fn open(said: Option<Arc<Vec<i16>>>, to: Option<To>) -> Mic {
         let s = Arc::new(Shared::default());
         let mine = s.clone();
         let hears = std::thread::spawn(move || match said {
-            Some(v) => pretend(&mine, &v),
-            None => unsafe { hear(&mine) },
+            Some(v) => pretend(&mine, &v, &to),
+            None => unsafe { hear(&mine, &to) },
         });
         Mic { s, hears }
     }
@@ -59,17 +62,20 @@ impl Mic {
     }
 }
 
-fn heard(s: &Shared, piece: &[i16], all: &mut Vec<i16>) {
+fn heard(s: &Shared, piece: &[i16], all: &mut Vec<i16>, to: &Option<To>) {
     if piece.is_empty() {
         return;
     }
-    all.extend_from_slice(piece);
+    match to {
+        Some(f) => f(piece.to_vec()),
+        None => all.extend_from_slice(piece),
+    }
     let sum: f32 = piece.iter().map(|&v| (v as f32 / 32768.0).powi(2)).sum();
     s.level.store((sum / piece.len() as f32).sqrt().to_bits(), Relaxed);
     s.live.store(true, Relaxed);
 }
 
-unsafe fn hear(s: &Shared) -> Vec<i16> {
+unsafe fn hear(s: &Shared, to: &Option<To>) -> Vec<i16> {
     let mut all = Vec::new();
     unsafe {
         let came = CreateEventW(null(), 0, 0, null());
@@ -96,7 +102,7 @@ unsafe fn hear(s: &Shared) -> Vec<i16> {
                 if std::ptr::read_volatile(&raw const (*x).dwFlags) & WHDR_DONE == 0 {
                     break;
                 }
-                heard(s, std::slice::from_raw_parts((*x).lpData as *const i16, (*x).dwBytesRecorded as usize / 2), all);
+                heard(s, std::slice::from_raw_parts((*x).lpData as *const i16, (*x).dwBytesRecorded as usize / 2), all, to);
                 (*x).dwFlags &= !WHDR_DONE;
                 (*x).dwBytesRecorded = 0;
                 if again {
@@ -121,17 +127,22 @@ unsafe fn hear(s: &Shared) -> Vec<i16> {
 }
 
 /// A kept recording, heard at the speed it was said; what is left of it when the key is let go is heard at once.
-fn pretend(s: &Shared, said: &[i16]) -> Vec<i16> {
+fn pretend(s: &Shared, said: &[i16], to: &Option<To>) -> Vec<i16> {
     let (mut all, began) = (Vec::new(), Instant::now());
     for (i, p) in said.chunks(PIECE).enumerate() {
         while !s.over.load(Relaxed) && began.elapsed() < Duration::from_millis(50 * (i as u64 + 1)) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        heard(s, p, &mut all);
+        heard(s, p, &mut all, to);
     }
+    // After it, a quiet room.
+    let hush = [3i16; PIECE];
     while !s.over.load(Relaxed) {
         s.level.store(0, Relaxed);
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some(f) = to {
+            f(hush.to_vec());
+        }
     }
     all
 }

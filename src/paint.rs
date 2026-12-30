@@ -205,6 +205,32 @@ pub fn measure(t: &str, r: Role, max: i32) -> Box2 {
     }
 }
 
+/// How far a word in the middle of a button is moved so that its letters stand in the middle, not the room Windows keeps for
+/// them: that room counts the tails under the line, and the words lay three pixels low.
+fn settle(dc: HDC, key: (i32, Weight), arabic: bool) -> i32 {
+    thread_local!(static BY: RefCell<HashMap<(i32, Weight, bool), i32>> = RefCell::default());
+    if let Some(v) = BY.with(|m| m.borrow().get(&(key.0, key.1, arabic)).copied()) {
+        return v;
+    }
+    let v = unsafe {
+        let (mut t, mut g): (TEXTMETRICW, GLYPHMETRICS) = (std::mem::zeroed(), std::mem::zeroed());
+        GetTextMetricsW(dc, &mut t);
+        let one = FIXED { fract: 0, value: 1 };
+        let none = FIXED { fract: 0, value: 0 };
+        let same = MAT2 { eM11: one, eM12: none, eM21: none, eM22: one };
+        let tall = if arabic { 'ا' } else { 'H' } as u32;
+        if GetGlyphOutlineW(dc, tall, GGO_METRICS, &mut g, 0, null_mut(), &same) == u32::MAX || g.gmptGlyphOrigin.y <= 0 {
+            0
+        } else {
+            // Arabic goes under its line more than it stands over it, so it is held a little higher.
+            let lift = if arabic { key.0 as f32 * 0.07 } else { 0.0 };
+            (g.gmptGlyphOrigin.y as f32 / 2.0 - lift - (t.tmAscent - t.tmDescent) as f32 / 2.0).round() as i32
+        }
+    };
+    BY.with(|m| m.borrow_mut().insert((key.0, key.1, arabic), v));
+    v
+}
+
 pub struct Canvas {
     pub w: i32,
     pub h: i32,
@@ -292,7 +318,8 @@ impl Canvas {
         unsafe {
             let old = SelectObject(self.dc, font(r) as _);
             SetTextColor(self.dc, colorref(c));
-            let mut r = RECT { left: b.x, top: b.y, right: b.x + b.w, bottom: b.y + b.h };
+            let by = if side == Side::Middle && !lines { settle(self.dc, (s(r.px as f32), r.weight), t.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))) } else { 0 };
+            let mut r = RECT { left: b.x, top: b.y + by, right: b.x + b.w, bottom: b.y + b.h + by };
             DrawTextW(self.dc, win::w(t).as_mut_ptr(), -1, &mut r, flags(side, lines));
             SelectObject(self.dc, old);
         }

@@ -1,6 +1,7 @@
-//! What is kept between days: a few choices in the registry. Never a sound and never a word.
+//! What is kept between days: a few choices and the list of somebody's own words, in the registry. Never a sound, and never
+//! what was said.
 
-use crate::{hear::Lang, keys::Trigger, win};
+use crate::{keys::Trigger, tongues::{self, Lang}, win};
 
 pub const NAME: &str = "Nox Dictation";
 pub const KEY: &str = r"Software\Nox Dictation";
@@ -8,15 +9,20 @@ pub const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// The language that is heard; `None` lets the engine tell from the voice.
 pub fn lang() -> Option<Lang> {
-    match win::read(KEY, "Lang").as_deref() {
-        Some("ar") => Some(Lang::Ar),
-        Some("en") => Some(Lang::En),
-        _ => None,
-    }
+    win::read(KEY, "Lang").and_then(|c| Lang::of(&c)).filter(|l| tongues::here(l.it().pack))
 }
 
 pub fn set_lang(l: Option<Lang>) {
-    win::write(KEY, "Lang", match l { Some(Lang::Ar) => "ar", Some(Lang::En) => "en", None => "auto" });
+    win::write(KEY, "Lang", l.map_or("auto", |l| l.it().code));
+}
+
+/// «My words», as they were typed.
+pub fn words() -> String {
+    win::read(KEY, "Words").unwrap_or_default()
+}
+
+pub fn set_words(s: &str) -> bool {
+    win::write(KEY, "Words", s)
 }
 
 pub fn trigger() -> Trigger {

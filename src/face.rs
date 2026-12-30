@@ -1,12 +1,13 @@
 //! The window. Each page is told as a list of things to draw and a list of things to touch; what can be touched is a real
 //! Windows button, so the Tab key, the space bar and a screen reader all know it.
 
-use crate::app::{News, app};
-use crate::hear::Lang;
+use crate::app::{self, News, app};
+use crate::hear;
 use crate::orb::{Orb, Pose};
 use crate::paint::*;
+use crate::tongues::{self, Lang, OWN, PACKS};
 use crate::words::{arabic, set_arabic, t};
-use crate::{kept, win};
+use crate::{kept, turn, win};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::null_mut;
@@ -21,6 +22,10 @@ enum Page {
     Home,
     Paper,
     Settings,
+    /// Which languages are heard, and bringing more.
+    Tongues,
+    /// Somebody's own words.
+    Words,
     Setup,
 }
 
@@ -35,6 +40,8 @@ enum Kind {
     Row,
     /// One of a few choices beside each other.
     Pick,
+    /// What is chosen now, with a list behind it.
+    List,
     Switch,
     /// The window's own two, in its corner.
     Small,
@@ -73,7 +80,13 @@ const COPY: u16 = 1004;
 const SAVE: u16 = 1005;
 const STOP: u16 = 1006;
 const KEY: u16 = 1007;
+const TONGUES: u16 = 1008;
+const WORDS_: u16 = 1009;
 const HEARS: u16 = 1010;
+const TRANSLATE: u16 = 1011;
+const BEFORE: u16 = 1012;
+const AFTER: u16 = 1013;
+const KEEP: u16 = 1014;
 const FACE: u16 = 1020;
 const STARTS: u16 = 1030;
 const LOOKS: u16 = 1031;
@@ -82,7 +95,13 @@ const SAID: u16 = 1040;
 const INSTALL: u16 = 1050;
 const SMALL: u16 = 1060;
 const SHUT: u16 = 1061;
+/// One for each place in the list of languages: the same buttons stay while the list is turned.
+const PACK: u16 = 1200;
 const EDIT: usize = 1100;
+
+/// Where the list of languages begins, and the room of one of them.
+const LIST: f32 = 268.0;
+const ROW: f32 = 58.0;
 
 /// The strip at the top of every page: the logo, the window's two buttons, and room to take hold of it. There is no bar of
 /// Windows above it, so the window is all one piece.
@@ -98,12 +117,15 @@ pub struct Face {
     draw: RefCell<Vec<Draw>>,
     hot: Cell<usize>,
     edit: Cell<usize>,
-    edit_lang: Cell<Option<Lang>>,
+    edit_lang: Cell<Option<(bool, bool)>>,
+    /// Which part of the list of languages is shown.
+    part: Cell<usize>,
     /// Which of the last words was just copied; or 9 for the whole paper.
     copied: Cell<Option<u16>>,
     note: RefCell<String>,
     orb: RefCell<Option<(i32, Vec<u32>)>>,
     brush: Cell<usize>,
+    under: Cell<usize>,
 }
 
 /// Lays things from the side where reading begins.
@@ -191,12 +213,19 @@ impl Face {
         self.go(Page::Settings);
     }
 
+    /// How many languages fit, and how many parts that makes.
+    fn parts(h: i32) -> (usize, usize) {
+        let fit = ((h - s(24.0 + 40.0 + 14.0) - s(LIST)) / s(ROW)).max(1) as usize;
+        (fit, (PACKS.len() - OWN).div_ceil(fit))
+    }
+
     pub fn paper(&self) {
         self.open();
         self.go(Page::Paper);
     }
 
     fn go(&self, p: Page) {
+        self.keep();
         self.note.borrow_mut().clear();
         self.copied.set(None);
         self.page.set(Some(p));
@@ -228,6 +257,8 @@ impl Face {
             Some(Page::Home) => self.home(&mut y, h - down),
             Some(Page::Paper) => self.recording(&mut y, h - down),
             Some(Page::Settings) => self.choices(&mut y, h - down),
+            Some(Page::Tongues) => self.tongues(&mut y, h - down),
+            Some(Page::Words) => self.mine(&mut y, h - down),
             Some(Page::Setup) => self.setup(&mut y, h - down),
             None => {}
         }
@@ -378,7 +409,7 @@ impl Face {
         let word = if choosing { t("إلغاء", "Cancel") } else { change };
         let (bw, cap) = (y.room(word), a.trigger.get().name());
         let cw = if choosing { 0 } else { wide(&cap, TAG) + s(18.0) };
-        let under = if choosing { t("اضغط دلوقتي الزرار اللي عايزه", "Press the key you want now") } else { t("بتضغطه وإنت بتتكلم", "Held while you speak") };
+        let under = if choosing { t("اضغط دلوقتي الزرار اللي عايزه", "Press the key you want now") } else { t("اضغطه وإنت بتتكلم، أو دوسه مرتين وسيبه", "Hold it, or tap it twice and let go") };
         let cy = row(y, &mut top, t("زرار الكلام", "The key"), under, bw + cw + s(10.0));
         let r = y.at(y.w - pad - bw, cy, bw, s(40.0));
         y.touch(KEY, if choosing { Kind::Full } else { Kind::Quiet }, word, r, false, l.page).name = format!("{}: {cap}. {word}", t("زرار الكلام", "The key"));
@@ -402,8 +433,16 @@ impl Face {
                 x += w;
             }
         };
-        let hears = kept::lang();
-        few(y, &mut top, t("بتتكلم", "You speak"), t("التلقائي بيعرف لوحده", "Automatic can tell"), HEARS, &[(t("تلقائي", "Automatic"), hears.is_none()), (t("عربي", "Arabic"), hears == Some(Lang::Ar)), (t("إنجليزي", "English"), hears == Some(Lang::En))]);
+        let hears = kept::lang().map_or(t("تلقائي: بيعرف لوحده", "Automatic: it can tell"), Lang::name);
+        for (id, name, under, word) in [
+            (TONGUES, t("اللغات", "Languages"), hears, t("اختار", "Choose")),
+            (WORDS_, t("كلماتي", "My words"), t("أسامي ومصطلحات تتكتب زي ما إنت عايز", "Names and terms, written your way"), t("افتحها", "Open")),
+        ] {
+            let bw = y.room(word);
+            let cy = row(y, &mut top, name, under, bw);
+            let r = y.at(y.w - pad - bw, cy, bw, s(40.0));
+            y.touch(id, Kind::Quiet, word, r, false, l.page).name = format!("{name}: {word}");
+        }
         few(y, &mut top, t("لغة البرنامج", "The program's language"), "", FACE, &[("العربية", y.ar), ("English", !y.ar)]);
         for (id, name, under, on) in [
             (STARTS, t("يفتح مع ويندوز", "Open with Windows"), t("بيستنى جنب الساعة من غير ما ياخد حاجة", "Waits beside the clock, taking almost nothing"), kept::starts()),
@@ -433,6 +472,150 @@ impl Face {
         if !note.is_empty() {
             let b = y.at(pad, (top + s(4.0)).min(h - s(60.0)), inner, s(56.0));
             y.draw.push(Draw::Text(note.clone(), ACTION, b, l.blue, Side::Start, true));
+        }
+    }
+
+    fn tongues(&self, y: &mut Lay, h: i32) {
+        let (pad, l, a) = (s(32.0), y.l, app());
+        self.head(y, t("اللغات", "Languages"));
+        let inner = y.w - 2 * pad;
+        let hears = kept::lang();
+        let mut top = s(78.0);
+        for (id, name, under, word) in [
+            (HEARS, t("بتتكلم", "You speak"), t("التلقائي بيعرف لوحده من صوتك", "Automatic tells from your voice"), hears.map_or(t("تلقائي", "Automatic"), Lang::name)),
+        ] {
+            y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
+            let bw = y.room(word) + s(16.0);
+            let w = inner - bw - s(12.0);
+            let b = y.at(pad, top + s(11.0), w, s(26.0));
+            y.text(name, ITEM, b);
+            let b = y.at(pad, top + s(37.0), w, s(24.0));
+            y.text(under, NOTE, b);
+            let r = y.at(y.w - pad - bw, top + s(17.0), bw, s(40.0));
+            y.touch(id, Kind::List, word, r, false, l.page).name = format!("{name}: {word}");
+            top += s(74.0);
+        }
+        // Speaking Arabic and writing English
+        {
+            y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
+            let (here, coming) = (turn::here(&tongues::folder()), a.coming.get().filter(|c| c.0 == app::TURN));
+            let name = t("اتكلم عربي، واكتب إنجليزي", "Speak Arabic, write English");
+            let word = if here { t("امسحها", "Remove") } else { t("نزّلها", "Get it") };
+            let under = match coming {
+                Some((_, d)) => format!("{} {}%", t("بنزّلها…", "Downloading…"), (d * 100.0) as u32),
+                None if here => t("اضغط Ctrl + Alt وإنت بتتكلم", "Hold Ctrl + Alt while you speak").into(),
+                None => format!("{} {}", turn::size().div_ceil(1 << 20), t("ميجا، وبتشتغل بـ Ctrl + Alt", "MB, then hold Ctrl + Alt")),
+            };
+            let bw = if coming.is_some() { s(96.0) } else { y.room(word) };
+            let w = inner - bw - s(12.0);
+            let b = y.at(pad, top + s(11.0), w, s(26.0));
+            y.text(name, ITEM, b);
+            let b = y.at(pad, top + s(37.0), w, s(24.0));
+            y.text(&under, NOTE, b);
+            if let Some((_, d)) = coming {
+                let b = y.at(y.w - pad - bw, top + s(34.0), bw, s(5.0));
+                y.draw.push(Draw::Round(b, 9.0, l.line));
+                let b = y.at(y.w - pad - bw, top + s(34.0), ((bw as f32 * d) as i32).max(s(5.0)), s(5.0));
+                y.draw.push(Draw::Round(b, 9.0, l.blue));
+            } else {
+                let r = y.at(y.w - pad - bw, top + s(17.0), bw, s(40.0));
+                y.touch(TRANSLATE, Kind::Quiet, word, r, false, l.page).name = format!("{word}: {name}");
+            }
+            top += s(74.0);
+        }
+        y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
+        let b = y.at(pad, top + s(12.0), inner, s(26.0));
+        let note = self.note.borrow();
+        if note.is_empty() {
+            y.text(t("لغات تانية: تنزل مرة، وتشتغل من غير نت", "More languages: brought once, then no internet"), LABEL, b);
+        } else {
+            y.draw.push(Draw::Text(note.clone(), LABEL, b, l.blue, Side::Start, false));
+        }
+        let (fit, parts) = Self::parts(h);
+        let part = self.part.get().min(parts - 1);
+        top = s(LIST);
+        for (place, p) in (OWN + part * fit..PACKS.len()).take(fit).enumerate() {
+            y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
+            let names: Vec<&str> = tongues::all_of(p).map(Lang::name).collect();
+            let (here, coming) = (tongues::here(p), a.coming.get().filter(|c| c.0 == p));
+            let word = if here { t("امسحها", "Remove") } else { t("نزّلها", "Get it") };
+            let size = format!("{} {}", PACKS[p].size.div_ceil(1 << 20), t("ميجا", "MB"));
+            let bw = if coming.is_some() { s(96.0) } else { y.room(word) };
+            let w = inner - bw - s(12.0);
+            let whole = names.join(t("، ", ", "));
+            let b = y.at(pad, top + s(5.0), w, s(26.0));
+            y.text(&whole, ITEM, b);
+            let state = match coming {
+                Some((_, d)) => format!("{} {}%", t("بنزّلها…", "Downloading…"), (d * 100.0) as u32),
+                None if here => t("موجودة على جهازك", "On this computer").into(),
+                None => size,
+            };
+            let b = y.at(pad, top + s(29.0), w, s(24.0));
+            y.text(&state, NOTE, b);
+            if let Some((_, d)) = coming {
+                let b = y.at(y.w - pad - bw, top + s(26.0), bw, s(5.0));
+                y.draw.push(Draw::Round(b, 9.0, l.line));
+                let b = y.at(y.w - pad - bw, top + s(26.0), ((bw as f32 * d) as i32).max(s(5.0)), s(5.0));
+                y.draw.push(Draw::Round(b, 9.0, l.blue));
+            } else {
+                let r = y.at(y.w - pad - bw, top + s(9.0), bw, s(40.0));
+                y.touch(PACK + place as u16, Kind::Quiet, word, r, false, l.page).name = format!("{word}: {whole}");
+            }
+            top += s(ROW);
+        }
+        let foot = h - s(24.0) - s(40.0);
+        let mut x = pad;
+        for (id, word, on) in [(BEFORE, t("اللي قبله", "Before"), part > 0), (AFTER, t("اللي بعده", "More"), part + 1 < parts)] {
+            if on {
+                let bw = y.room(word);
+                let r = y.at(x, foot, bw, s(40.0));
+                y.touch(id, Kind::Quiet, word, r, false, l.page);
+                x += bw + s(10.0);
+            }
+        }
+        let count = format!("{} / {parts}", part + 1);
+        let b = y.at(y.w - pad - s(80.0), foot, s(80.0), s(40.0));
+        y.draw.push(Draw::Text(count, NOTE, b, l.muted, Side::End, false));
+    }
+
+    fn mine(&self, y: &mut Lay, h: i32) {
+        let (pad, l) = (s(32.0), y.l);
+        self.head(y, t("كلماتي", "My words"));
+        let inner = y.w - 2 * pad;
+        let b = y.at(pad, s(62.0), inner, NOTE.room() * 2);
+        y.lines(t("كل كلمة في سطر، زي أسامي الناس والمواد.\nعايزها بالإنجليزي؟ اكتب: فارماكولوجي = Pharmacology", "One on each line: names, subjects, products.\nHeard one way and written another: heard = written"), NOTE, b);
+        y.draw.push(Draw::Round(paper_box(y.w, h), 22.0 * scale(), l.card));
+        let foot = h - s(24.0) - s(40.0);
+        let word = if self.copied.get() == Some(9) { t("اتحفظت", "Saved") } else { t("احفظ", "Save") };
+        let bw = y.room(word);
+        let r = y.at(pad, foot, bw, s(40.0));
+        y.touch(KEEP, Kind::Full, word, r, false, l.page);
+    }
+
+    /// Somebody's words are kept as soon as the page is left, too.
+    fn keep(&self) {
+        if self.page.get() == Some(Page::Words) && self.edit.get() != 0 {
+            let w = self.words();
+            if w != kept::words() && kept::set_words(&w) {
+                app().anew();
+            }
+        }
+    }
+
+    /// Windows' own list, under what was touched: a number for each line, and which one is chosen now.
+    fn list(&self, id: u16, all: &[(String, bool)]) -> Option<usize> {
+        let r = self.touch.borrow().iter().find(|c| c.0.id == id).map(|c| c.0.r)?;
+        let ar = arabic();
+        unsafe {
+            let m = CreatePopupMenu();
+            for (i, (name, on)) in all.iter().enumerate() {
+                AppendMenuW(m, if *on { MF_CHECKED } else { MF_STRING } | if ar { 0x2000 } else { 0 }, i + 1, win::w(name).as_ptr());
+            }
+            let mut p = POINT { x: if ar { r.x + r.w } else { r.x }, y: r.y + r.h + s(4.0) };
+            ClientToScreen(self.hwnd(), &mut p);
+            let c = TrackPopupMenu(m, TPM_RETURNCMD | if ar { TPM_LAYOUTRTL | TPM_RIGHTALIGN } else { 0 }, p.x, p.y, 0, self.hwnd(), std::ptr::null());
+            DestroyMenu(m);
+            (c > 0).then(|| c as usize - 1)
         }
     }
 
@@ -498,7 +681,7 @@ impl Face {
                         b
                     }
                     None => {
-                        let b = CreateWindowExW(0, win::w("BUTTON").as_ptr(), name.as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, c.r.x, c.r.y, c.r.w, c.r.h, h, c.id as usize as HMENU, win::instance(), std::ptr::null());
+                        let b = CreateWindowExW(0, win::w("BUTTON").as_ptr(), name.as_ptr(), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32, c.r.x, c.r.y, c.r.w, c.r.h, h, c.id as usize as HMENU, win::instance(), std::ptr::null());
                         SetWindowSubclass(b, Some(touch_proc), 1, 0);
                         b
                     }
@@ -513,19 +696,30 @@ impl Face {
             }
         }
         self.edit(r.right, r.bottom);
-        unsafe { RedrawWindow(h, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN) };
+        // A new button is shown only now, when it is known how it looks, and everything is painted at once: Windows showed it
+        // white for a moment.
+        unsafe {
+            for (_, b) in self.touch.borrow().iter() {
+                if IsWindowVisible(*b as HWND) == 0 {
+                    ShowWindow(*b as HWND, SW_SHOWNA);
+                }
+            }
+            RedrawWindow(h, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
     }
 
     /// The box with a recording's words: a real one, so that they can be mended, chosen and copied.
     fn edit(&self, w: i32, h: i32) {
         unsafe {
             let old = self.edit.get() as HWND;
-            let (page, lang) = (self.page.get(), app().paper.borrow().lang);
-            if !old.is_null() && (page != Some(Page::Paper) || self.edit_lang.get() != Some(lang)) {
+            let page = self.page.get();
+            let (paper, mine) = (page == Some(Page::Paper), page == Some(Page::Words));
+            let kind = (paper, if paper { app().paper.borrow().lang.it().rtl } else { arabic() });
+            if !old.is_null() && (!(paper || mine) || self.edit_lang.get() != Some(kind)) {
                 self.edit.set(0);
                 DestroyWindow(old);
             }
-            if page != Some(Page::Paper) {
+            if !(paper || mine) {
                 return;
             }
             let mut b = paper_box(w, h - strip());
@@ -533,16 +727,24 @@ impl Face {
             let (x, y, w, h) = (b.x + s(18.0), b.y + s(16.0), b.w - s(26.0), b.h - s(32.0));
             if self.edit.get() == 0 {
                 // English reads from the left, or its full stops stand on the wrong side.
-                let ex = if lang == Lang::Ar { WS_EX_RTLREADING | WS_EX_RIGHT | WS_EX_LEFTSCROLLBAR } else { 0 };
-                let e = CreateWindowExW(ex, win::w("EDIT").as_ptr(), std::ptr::null(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL) as u32, x, y, w, h, self.hwnd(), EDIT as HMENU, win::instance(), std::ptr::null());
+                let ex = if kind.1 { WS_EX_RTLREADING | WS_EX_RIGHT | WS_EX_LEFTSCROLLBAR } else { 0 };
+                let e = CreateWindowExW(ex, win::w("EDIT").as_ptr(), std::ptr::null(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | if mine { ES_WANTRETURN } else { 0 }) as u32, x, y, w, h, self.hwnd(), EDIT as HMENU, win::instance(), std::ptr::null());
                 SendMessageW(e, EM_SETLIMITTEXT, 0, 0);
                 SendMessageW(e, WM_SETFONT, font(WORDS) as usize, 0);
                 SetWindowTheme(e, win::w(if look().dark { "DarkMode_Explorer" } else { "Explorer" }).as_ptr(), std::ptr::null());
                 self.edit.set(e as usize);
-                self.edit_lang.set(Some(lang));
+                self.edit_lang.set(Some(kind));
+                if mine {
+                    SetWindowTextW(e, win::w(&kept::words()).as_ptr());
+                }
             }
             let e = self.edit.get() as HWND;
             MoveWindow(e, x, y, w, h, 1);
+            if mine {
+                let lines = SendMessageW(e, EM_GETLINECOUNT, 0, 0) as i32;
+                ShowScrollBar(e, SB_VERT, (lines * measure("م", WORDS, 0).h > h) as i32);
+                return;
+            }
             let p = app().paper.borrow();
             SendMessageW(e, EM_SETREADONLY, p.busy as usize, 0);
             let has = self.words();
@@ -662,6 +864,18 @@ impl Face {
                 }
                 p.text(&c.text, ACTION, whole, if c.on { l.on_ink } else if hot { l.ink } else { l.muted }, Side::Middle, false);
             }
+            Kind::List => {
+                if hot || press {
+                    p.round(whole, r, shade(l.card));
+                }
+                p.ring(whole, r, k.max(1.0), l.line);
+                // The words, and a small arrow down where reading ends.
+                let (ar, room) = (arabic(), s(16.0));
+                p.text(&c.text, ACTION, bx(if ar { room } else { 0 }, 0, w - room, h), l.ink, Side::Middle, false);
+                let (x, y, n) = (if ar { s(20.0) } else { w - s(20.0) } as f32, h as f32 / 2.0, 4.0 * k);
+                p.line((x - n, y - n / 2.0), (x, y + n / 2.0), 1.6 * k, l.muted);
+                p.line((x, y + n / 2.0), (x + n, y - n / 2.0), 1.6 * k, l.muted);
+            }
             Kind::Switch => {
                 let t = bx(s(2.0), (h - s(28.0)) / 2, w - s(4.0), s(28.0));
                 p.round(t, 99.0, shade(if c.on { l.blue } else { l.line }));
@@ -700,6 +914,7 @@ impl Face {
                     }
                     self.go(Page::Home);
                 }
+                Some(Page::Tongues | Page::Words) => self.go(Page::Settings),
                 Some(Page::Paper) => {
                     if a.paper.borrow().busy {
                         a.stop_paper();
@@ -719,7 +934,47 @@ impl Face {
                 a.choose(!a.choosing.get());
                 self.say("");
             }
-            HEARS..=1012 => kept::set_lang([None, Some(Lang::Ar), Some(Lang::En)][(id - HEARS) as usize]),
+            TONGUES => self.go(Page::Tongues),
+            WORDS_ => self.go(Page::Words),
+            HEARS => {
+                let (now, all) = (kept::lang(), tongues::ready());
+                let mut names = vec![(t("تلقائي", "Automatic").to_string(), now.is_none())];
+                names.extend(all.iter().map(|&l| (l.name().to_string(), now == Some(l))));
+                if let Some(i) = self.list(id, &names) {
+                    kept::set_lang(i.checked_sub(1).map(|i| all[i]));
+                }
+            }
+            TRANSLATE => {
+                self.say("");
+                if turn::here(&tongues::folder()) {
+                    turn::send_away(&tongues::folder());
+                    a.anew();
+                } else {
+                    a.bring(app::TURN);
+                }
+            }
+            BEFORE => self.turn(-1),
+            AFTER => self.turn(1),
+            KEEP => {
+                self.keep();
+                self.mark(9);
+            }
+            PACK..=1299 => {
+                let mut r: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetClientRect(self.hwnd(), &mut r) };
+                let (fit, parts) = Self::parts(r.bottom - strip());
+                let p = OWN + self.part.get().min(parts - 1) * fit + (id - PACK) as usize;
+                if p >= PACKS.len() {
+                    return;
+                }
+                self.say("");
+                if tongues::here(p) {
+                    tongues::send_away(p);
+                    a.anew();
+                } else {
+                    a.bring(p);
+                }
+            }
             FACE | 1021 => set_arabic(id == FACE),
             STARTS if self.page.get() == Some(Page::Setup) => a.starts.set(!a.starts.get()),
             STARTS => kept::set_starts(!kept::starts()),
@@ -745,6 +1000,14 @@ impl Face {
             _ => return,
         }
         self.refresh();
+    }
+
+    /// The next languages of the list, or those before.
+    fn turn(&self, by: isize) {
+        let mut r: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.hwnd(), &mut r) };
+        let (_, parts) = Self::parts(r.bottom - strip());
+        self.part.set((self.part.get().min(parts - 1) as isize + by).clamp(0, parts as isize - 1) as usize);
     }
 
     fn mark(&self, i: u16) {
@@ -782,9 +1045,11 @@ impl Face {
         let name = PathBuf::from(&app().paper.borrow().name).with_extension("txt");
         let mut b = win::w(&name.to_string_lossy());
         b.resize(1024, 0);
-        let kinds: Vec<u16> = "Text\0*.txt\0\0".encode_utf16().collect();
+        let subtitled = !app().paper.borrow().lines.is_empty();
+        let kinds = format!("{}\0*.txt\0{}\0", t("نص", "Text"), if subtitled { format!("{}\0*.srt\0", t("ترجمة للفيديو (SRT)", "Subtitles (SRT)")) } else { String::new() });
+        let kinds: Vec<u16> = kinds.encode_utf16().collect();
         let ext = win::w("txt");
-        let got = unsafe {
+        let (got, mut srt) = unsafe {
             let mut o: OPENFILENAMEW = std::mem::zeroed();
             o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
             o.hwndOwner = self.hwnd();
@@ -793,10 +1058,18 @@ impl Face {
             o.nMaxFile = b.len() as u32;
             o.lpstrDefExt = ext.as_ptr();
             o.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-            GetSaveFileNameW(&mut o) != 0
+            let got = GetSaveFileNameW(&mut o) != 0;
+            (got, subtitled && o.nFilterIndex == 2)
         };
         if got {
-            let ok = std::fs::write(win::from_w(&b), format!("\u{FEFF}{}", self.words())).is_ok();
+            let mut to = PathBuf::from(win::from_w(&b));
+            // Windows puts «.txt» on a name whichever kind was chosen.
+            if srt && to.extension().is_none_or(|e| !e.eq_ignore_ascii_case("srt")) {
+                to.set_extension("srt");
+            }
+            srt = to.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")) && subtitled;
+            let what = if srt { hear::subtitles(&app().paper.borrow().lines) } else { self.words() };
+            let ok = std::fs::write(to, format!("\u{FEFF}{what}")).is_ok();
             app().paper.borrow_mut().note = if ok { t("اتحفظ", "Saved") } else { t("ماعرفتش أحفظه هنا. جرّب مكان تاني", "It could not be saved there. Try another place") }.into();
         }
     }
@@ -881,6 +1154,10 @@ unsafe extern "system" fn face_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 return r;
             }
             WM_SIZE => f.refresh(),
+            WM_MOUSEWHEEL if f.page.get() == Some(Page::Tongues) => {
+                f.turn(if (w >> 16) as i16 > 0 { -1 } else { 1 });
+                f.refresh();
+            }
             WM_GETMINMAXINFO => {
                 let i = &mut *(l as *mut MINMAXINFO);
                 (i.ptMinTrackSize.x, i.ptMinTrackSize.y) = (s(520.0), s(640.0));
@@ -889,6 +1166,10 @@ unsafe extern "system" fn face_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             WM_DRAWITEM => {
                 f.touchable(&*(l as *const DRAWITEMSTRUCT));
                 return 1;
+            }
+            WM_CTLCOLORBTN => {
+                DeleteObject(f.under.replace(CreateSolidBrush(colorref(look().page)) as usize) as _);
+                return f.under.get() as LRESULT;
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let k = look();
@@ -933,6 +1214,7 @@ unsafe extern "system" fn face_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 if app().choosing.get() {
                     app().choose(false);
                 }
+                f.keep();
                 // Closed, it waits beside the clock, and what it was drawn with is let go.
                 f.h.set(0);
                 f.touch.borrow_mut().clear();

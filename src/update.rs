@@ -1,4 +1,5 @@
-//! A newer version, from the program's own page on GitHub. This is the only thing it ever asks of the network.
+//! A newer version, from the program's own page on GitHub. This, and a language somebody asks for, is all it ever
+//! asks of the network.
 
 use crate::win::{self, w};
 use std::{io::Write, path::PathBuf, ptr::{null, null_mut}};
@@ -65,7 +66,7 @@ impl Drop for H {
     }
 }
 
-fn get(host: &str, path: &str, most: u64, mut take: impl FnMut(&[u8]) -> bool) -> Result<(), Why> {
+pub fn get(host: &str, path: &str, most: u64, mut take: impl FnMut(&[u8]) -> bool) -> Result<(), Why> {
     unsafe {
         let s = H(WinHttpOpen(w("NoxDictation").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
         let c = H(WinHttpConnect(s.0, w(host).as_ptr(), 443, 0));

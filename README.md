@@ -11,7 +11,11 @@ On your own Windows computer. No account, no internet, nothing sent anywhere.</p
 
 - **Writes what you say, anywhere.** Hold the left Alt in any program, speak, and let go. The sentence is pasted at your cursor, and copied too.
 - **Understands Egyptian Arabic and English.** It tells which one you are speaking, and writes the English terms people say in the middle of Arabic.
-- **Writes recordings.** Drop a voice note, a lecture or a video on its window: mp3, m4a, wav, ogg, opus, flac, wma, mp4, webm and more.
+- **Speak Arabic, write English.** Hold Ctrl + Alt instead, and the sentence is written in English. It is brought once (45 MB, Settings, Languages) and then works with no internet. It gets simple sentences right and stumbles on slang, so read it before you send it.
+- **Hands free.** Tap the key twice and speak: each sentence is written when you finish it, in its own language. One tap ends it, or eight quiet seconds.
+- **Your own words.** List names and terms, and it writes them your way: `فارماكولوجي = Pharmacology`.
+- **Writes recordings.** Drop a voice note, a lecture or a video on its window: mp3, m4a, wav, ogg, opus, flac, wma, mp4, webm and more. Save the words as text, or as subtitles (SRT) with their times.
+- **More languages.** French, German, Spanish, Turkish, Persian, Hindi and some sixty more, 30 to 40 MB for each file.
 - **Your key.** Choose another one in the settings: right Ctrl, F8, Ctrl + Space, whatever suits you.
 - **Arabic and English face, light and dark.**
 
@@ -25,15 +29,15 @@ Written from top to bottom in Rust. Measured on a laptop from 2019 (Core i7-1051
 |---|---|
 | The program itself | 2 MB |
 | Memory while it waits | about 2 MB, and no processor |
-| Memory while it writes | about 80 MB, let go twenty seconds later |
+| Memory while it writes | about 80 MB, let go twenty seconds later (about 145 MB when it translates) |
 | A sentence of five seconds | written about 0.7 seconds after you let go |
 | A recording of 7.5 minutes | written in about 45 seconds |
 
 ## Private
 
-Sound is turned into words on your computer and then forgotten. Nothing you say is saved to the disk or sent. The last five sentences stay in memory, to copy again, until you close the program.
+Sound is turned into words on your computer and then forgotten. Nothing you say is saved to the disk or sent. The last five sentences stay in memory, to copy again, until you close the program. The list of your own words is kept in your Windows settings, on this computer.
 
-It follows the keyboard only to know when your key is held; it never keeps or sends what you type. The one thing it asks of the internet is whether there is a newer version, once a week, and you can switch that off.
+It follows the keyboard only to know when your key is held; it never keeps or sends what you type. It asks the internet whether there is a newer version, once a week, and you can switch that off; and it brings a language or the translation when you press the button for it. If you change windows while it writes, the words are only copied, so that they never land in the wrong place.
 
 ## Installing
 
@@ -47,12 +51,13 @@ It installs for you alone and needs no administrator. To take it off: Settings, 
 
 - It can hear a word wrong, as any dictation can: read what matters before you send it.
 - Arabic is tuned for Egyptian speech. Other dialects work less well.
+- Arabic and English inside one sentence are written in Arabic letters, unless the word is in your own list.
 - In a program that runs as administrator, Windows does not let other programs see the key.
 - Something wrong? [Tell me here](https://github.com/iAhmadMostafa/nox-dictation/issues).
 
 ## Building it
 
-You need [Rust](https://rustup.rs) 1.90 or newer, and the four model files from [TinyASR](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models) in one folder: `ar.tzf.gz`, `en-ru-uk.tzf.gz`, `tinylid.bin.gz`, `silero_vad.onnx.gz`.
+You need [Rust](https://rustup.rs) 1.90 or newer, and the five model files from [TinyASR](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models) in one folder: `ar.tzf.gz`, `en-ru-uk.tzf.gz`, `tinylid.bin.gz`, `silero_vad.onnx.gz`, `tinypar.tpar.gz`.
 
 ```
 cargo test --lib
@@ -64,6 +69,6 @@ target\release\examples\pack.exe target\release\NoxDictation.exe <folder of the 
 
 ## Thanks and licence
 
-The ear is [TinyASR](https://github.com/dkaraush/tinyasr) with its own models, and [Silero VAD](https://github.com/snakers4/silero-vad) hears where speech begins. The typeface is [Readex Pro](https://github.com/ThomasJockin/readexpro). See [NOTICES.txt](NOTICES.txt).
+The ear is [TinyASR](https://github.com/dkaraush/tinyasr) with its own models, the translation is [TinyTranslate](https://github.com/dkaraush/tinytranslate), and [Silero VAD](https://github.com/snakers4/silero-vad) hears where speech begins. The typeface is [Readex Pro](https://github.com/ThomasJockin/readexpro). See [NOTICES.txt](NOTICES.txt).
 
 The code is under the [Apache License 2.0](LICENSE). The NOX name and logo are not part of that licence.

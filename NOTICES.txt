@@ -5,6 +5,9 @@ TinyASR and its models (Arabic; English, Russian, Ukrainian; tinylid)
   The models were trained mostly on YODAS v3 (ESPnet, CC BY 3.0), a collection of Creative Commons audio:
   https://huggingface.co/datasets/espnet/yodas3
 
+TinyTranslate (Arabic said, English written) and its models, which are brought only when somebody asks for them
+  https://github.com/dkaraush/tinytranslate, Apache License 2.0.
+
 Silero VAD (hears where speech begins and ends)
   https://github.com/snakers4/silero-vad, MIT License.
   Copyright (c) 2020-present Silero Team

@@ -91,10 +91,34 @@ pub fn copy(owner: HWND, text: &str) -> bool {
     }
 }
 
+/// The window somebody writes in now, and whether what they are in is a box for a password (as far as Windows itself knows).
+pub fn front() -> usize {
+    unsafe { GetForegroundWindow() as usize }
+}
+
+pub fn secret() -> bool {
+    unsafe {
+        let mut g: GUITHREADINFO = std::mem::zeroed();
+        g.cbSize = size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(GetWindowThreadProcessId(GetForegroundWindow(), null_mut()), &mut g) == 0 || g.hwndFocus.is_null() {
+            return false;
+        }
+        let mut b = [0u16; 32];
+        GetClassNameW(g.hwndFocus, b.as_mut_ptr(), 32);
+        from_w(&b).to_lowercase().contains("edit") && GetWindowLongW(g.hwndFocus, GWL_STYLE) as u32 & 0x20 != 0
+    }
+}
+
 /// A value of the current user's registry.
 pub fn read(key: &str, name: &str) -> Option<String> {
-    let (mut b, mut n) = ([0u16; 1024], 2048u32);
-    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, w(key).as_ptr(), w(name).as_ptr(), RRF_RT_REG_SZ, null_mut(), b.as_mut_ptr() as *mut c_void, &mut n) };
+    let (key, name, mut n) = (w(key), w(name), 0u32);
+    let ask = |b: *mut c_void, n: &mut u32| unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), b, n) };
+    if ask(null_mut(), &mut n) != 0 {
+        return None;
+    }
+    let mut b = vec![0u16; n as usize / 2 + 2];
+    n = b.len() as u32 * 2;
+    let r = ask(b.as_mut_ptr() as *mut c_void, &mut n);
     (r == 0).then(|| from_w(&b))
 }
 

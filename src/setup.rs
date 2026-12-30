@@ -73,7 +73,7 @@ pub fn make(program: &[u8], files: &[(String, Vec<u8>)], to: &mut impl Write) ->
     to.write_all(SIGN)
 }
 
-fn gunzip(b: &[u8]) -> io::Result<Vec<u8>> {
+pub fn gunzip(b: &[u8]) -> io::Result<Vec<u8>> {
     let bad = || io::Error::other("a damaged file");
     if b.len() < 18 || b[..3] != [0x1F, 0x8B, 8] || b[3] & !8 != 0 {
         return Err(bad());
@@ -147,7 +147,7 @@ pub fn close_running() {
     }
 }
 
-fn put(to: &Path, b: &[u8]) -> io::Result<()> {
+pub fn put(to: &Path, b: &[u8]) -> io::Result<()> {
     if let Some(d) = to.parent() {
         fs::create_dir_all(d)?;
     }
@@ -250,6 +250,11 @@ pub fn remove(home: &Path) {
         }
     }
     let _ = fs::remove_file(list);
+    // The languages that were brought later are the program's too.
+    for p in 0..crate::tongues::PACKS.len() {
+        let _ = fs::remove_file(crate::tongues::file(&home.join("engine"), p));
+    }
+    crate::turn::send_away(&home.join("engine"));
     for _ in 0..20 {
         if fs::remove_file(home.join(EXE)).is_ok() {
             break;

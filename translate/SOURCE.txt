@@ -1,0 +1,3 @@
+TinyTranslate, https://github.com/dkaraush/tinytranslate, Apache-2.0 (LICENSE here).
+Its Rust source as it stands at commit 7a5531ca12c0712394664dd7dc9f94d888c9a6c5, unchanged.
+Its models are not here: the program brings the five it needs from the same commit when somebody asks for the translation.

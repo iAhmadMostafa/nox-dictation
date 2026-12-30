@@ -2,13 +2,14 @@
 
 use crate::face::Face;
 use crate::float::{Ball, Notice};
-use crate::hear::Lang;
+use crate::hear::Line;
 use crate::job::{self, Ask};
 use crate::keys::{self, Raw, Shield, Trigger};
 use crate::mic::Mic;
 use crate::orb::State;
+use crate::tongues::{self, ARABIC, Lang};
 use crate::words::t;
-use crate::{kept, setup, update, win};
+use crate::{kept, setup, turn, update, win};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -31,11 +32,15 @@ const WATCH: usize = 2;
 const TAIL: usize = 3;
 const PASTE: usize = 4;
 const WEEK: usize = 5;
+/// The translation, where packs of languages are counted.
+pub const TURN: usize = usize::MAX;
 
 pub enum Event {
     Engine(job::Told),
     Update(update::Told),
     Setup(Option<f32>, Result<PathBuf, String>),
+    /// A language on its way: how much of it is here, or how it ended.
+    Tongue(usize, Result<f32, update::Why>),
 }
 
 /// What is told from another thread to the program's own.
@@ -61,6 +66,8 @@ pub struct Paper {
     pub note: String,
     pub busy: bool,
     pub lang: Lang,
+    /// With their times, for subtitles; of one recording only.
+    pub lines: Vec<Line>,
     began: Instant,
 }
 
@@ -94,6 +101,16 @@ pub struct App {
     sure: Cell<bool>,
     shown: Cell<bool>,
     ending: Cell<bool>,
+    /// Hands free: it hears with no key held. And when the key was last let go at once, to know two touches from one.
+    free: Cell<bool>,
+    /// Ctrl and Alt together: what is said is wanted in English. `after`: one of the two is still down from the last time.
+    turning: Cell<bool>,
+    wanted: Cell<bool>,
+    unsure: Cell<bool>,
+    after: Cell<bool>,
+    /// The window that was in front when somebody began to speak: the words go there or nowhere.
+    target: Cell<usize>,
+    tapped: Cell<Option<Instant>>,
     since: Cell<Instant>,
     tries: Cell<u32>,
     /// What was said since the program began, newest first. In memory only.
@@ -106,6 +123,8 @@ pub struct App {
     pub pack: RefCell<Option<setup::Pack>>,
     pub starts: Cell<bool>,
     pub putting: Cell<Option<f32>>,
+    /// The language that is being brought, and how much of it is here.
+    pub coming: Cell<Option<(usize, f32)>>,
 }
 
 thread_local!(static APP: Cell<Option<&'static App>> = const { Cell::new(None) });
@@ -150,14 +169,13 @@ pub fn run(s: Start) {
     let class = if s.pack.is_some() { "NoxDictation.Setup" } else { "NoxDictation.Core" };
     let core = win::window(class, Some(core_proc), kept::NAME, WS_POPUP, WS_EX_TOOLWINDOW, (0, 0, 0, 0), null_mut());
     let post = Post(core as usize);
-    let here = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("engine"))).unwrap_or_default();
     let test = s.test.and_then(|f| std::fs::read(f).ok()).map(|b| Arc::new(b[44.min(b.len())..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()));
     let a: &'static App = Box::leak(Box::new(App {
         core,
         face: Face::default(),
         ball: Ball::new(level),
         notice: Notice::new(),
-        engine: job::start(here, move |t| post.send(Event::Engine(t))),
+        engine: job::start(tongues::folder(), move |t| post.send(Event::Engine(t))),
         test,
         mic: RefCell::new(None),
         shield: RefCell::new(None),
@@ -170,16 +188,24 @@ pub fn run(s: Start) {
         sure: Cell::new(false),
         shown: Cell::new(false),
         ending: Cell::new(false),
+        free: Cell::new(false),
+        turning: Cell::new(false),
+        wanted: Cell::new(false),
+        unsure: Cell::new(false),
+        after: Cell::new(false),
+        target: Cell::new(0),
+        tapped: Cell::new(None),
         since: Cell::new(Instant::now()),
         tries: Cell::new(0),
         said: RefCell::default(),
-        paper: RefCell::new(Paper { queue: VecDeque::new(), name: String::new(), before: String::new(), text: String::new(), done: 0.0, note: String::new(), busy: false, lang: Lang::Ar, began: Instant::now() }),
+        paper: RefCell::new(Paper { queue: VecDeque::new(), name: String::new(), before: String::new(), text: String::new(), done: 0.0, note: String::new(), busy: false, lang: ARABIC, lines: Vec::new(), began: Instant::now() }),
         news: RefCell::new(News::Quiet),
         tray: Cell::new(false),
         arrived: Cell::new(unsafe { RegisterWindowMessageW(win::w("TaskbarCreated").as_ptr()) }),
         pack: RefCell::new(s.pack),
         starts: Cell::new(true),
         putting: Cell::new(None),
+        coming: Cell::new(None),
     }));
     APP.set(Some(a));
     if a.pack.borrow().is_some() {
@@ -267,7 +293,7 @@ impl App {
     fn raw(&self, r: Raw) {
         let own = self.trigger.get();
         match r {
-            Raw::Mouse if self.held.get() && matches!(own, Trigger::Alone(_)) => self.spoil(),
+            Raw::Mouse if self.held.get() && !self.free.get() && (self.turning.get() || matches!(own, Trigger::Alone(_))) => self.spoil(),
             Raw::Mouse => {}
             Raw::Key(vk, down) if self.choosing.get() => {
                 let modifier = (VK_LSHIFT..=VK_RMENU).contains(&vk);
@@ -293,6 +319,9 @@ impl App {
                     self.chosen(Trigger::With(self.with.get(), vk));
                 }
             }
+            Raw::Key(vk, down) if self.both(vk, down) => {}
+            // Ctrl + Alt + something is a shortcut of its own.
+            Raw::Key(_, true) if self.turning.get() => self.spoil(),
             Raw::Key(vk, down) => match own {
                 Trigger::Alone(k) if vk == k => {
                     if !down {
@@ -318,15 +347,26 @@ impl App {
     }
 
     fn down(&self, spoilt: bool) {
+        if self.free.get() {
+            // One touch ends it; the touch itself is for nothing else.
+            self.held.set(true);
+            self.spoilt.set(true);
+            if matches!(self.trigger.get(), Trigger::Alone(VK_LMENU | VK_RMENU)) {
+                win::quiet_alt();
+            }
+            self.free_over();
+            return;
+        }
         self.held.set(true);
         self.spoilt.set(spoilt);
-        if matches!(self.trigger.get(), Trigger::Alone(_)) {
+        if self.turning.get() || matches!(self.trigger.get(), Trigger::Alone(_)) {
             keys::listen(self.core, true, true);
         }
         if !spoilt && self.mic.borrow().is_none() {
             self.sure.set(false);
             self.shown.set(false);
             self.since.set(Instant::now());
+            self.target.set(win::front());
             self.timer(HOLD, 30);
         }
     }
@@ -338,13 +378,96 @@ impl App {
         keys::listen(self.core, true, false);
         if self.sure.get() {
             self.let_go();
-        } else {
+            return;
+        }
+        let spoilt = self.spoilt.get();
+        self.leave();
+        // Twice, quickly, and nothing else between: it hears with the hands free.
+        let twice = self.tapped.take().is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+        if !spoilt && !self.turning.get() && !self.ending.get() && self.since.get().elapsed() < Duration::from_millis(340) {
+            if twice {
+                self.free();
+            } else {
+                self.tapped.set(Some(Instant::now()));
+            }
+        }
+    }
+
+    /// Hears until the key is touched again, or until nobody has spoken for a while; each sentence is written as it ends.
+    fn free(&self) {
+        self.target.set(win::front());
+        let _ = self.engine.send(Ask::Wake(false));
+        let _ = self.engine.send(Ask::Free(kept::lang()));
+        let to = self.engine.clone();
+        *self.mic.borrow_mut() = Some(Mic::open(self.test.clone(), Some(Box::new(move |p| drop(to.send(Ask::More(p)))))));
+        self.free.set(true);
+        self.since.set(Instant::now());
+        self.timer(HOLD, 30);
+    }
+
+    /// The microphone closes; what was said last is still on its way.
+    fn free_over(&self) {
+        if !self.free.replace(false) {
+            return;
+        }
+        self.stop(HOLD);
+        if let Some(m) = self.mic.take() {
+            m.stop();
+        }
+        if self.shown.replace(false) {
+            self.ball.set(State::Think);
+        }
+        let _ = self.engine.send(Ask::Enough);
+    }
+
+    /// The key whose letting go ends the speaking.
+    fn main_key(&self) -> u16 {
+        if self.turning.get() { VK_LMENU } else { self.trigger.get().vk() }
+    }
+
+    /// Ctrl and Alt, the left ones, whichever goes down first. True: this key was for them and for nothing else.
+    fn both(&self, vk: u16, down: bool) -> bool {
+        if !matches!(vk, VK_LMENU | VK_LCONTROL) {
+            return false;
+        }
+        let other = win::down(if vk == VK_LMENU { VK_LCONTROL } else { VK_LMENU });
+        if self.turning.get() {
+            if !down {
+                self.after.set(other);
+                self.up();
+                self.turning.set(false);
+            }
+            return true;
+        }
+        if self.after.get() {
+            // Until both are let go, neither begins anything.
+            self.after.set(down || other);
+            return true;
+        }
+        // The right Alt of some keyboards is told to Windows as Ctrl and Alt: that one writes letters.
+        if !down || !other || self.free.get() || self.ending.get() || win::down(VK_RMENU) || keys::beside(0) & (MOD_SHIFT | MOD_WIN) != 0 {
+            return false;
+        }
+        // The one that went down first may have begun an ordinary listening.
+        if self.held.replace(false) {
+            if self.spoilt.get() && !matches!(self.trigger.get(), Trigger::Alone(VK_LMENU | VK_LCONTROL)) {
+                self.held.set(true);
+                return false;
+            }
             self.leave();
         }
+        self.tapped.set(None);
+        self.turning.set(true);
+        self.down(false);
+        true
     }
 
     /// The key was for something else (Alt + Tab, a menu, a click): nothing is heard.
     fn spoil(&self) {
+        self.tapped.set(None);
+        if self.free.get() {
+            return;
+        }
         self.spoilt.set(true);
         if !self.ending.get() {
             self.leave();
@@ -368,7 +491,10 @@ impl App {
     /// before the first word; after a third of a second it is a wish to speak; and the orb shows only when sound is truly
     /// coming in.
     fn hold(&self) {
-        if !self.held.get() || self.spoilt.get() || !win::down(self.trigger.get().vk()) {
+        if self.free.get() {
+            return self.comes_in();
+        }
+        if !self.held.get() || self.spoilt.get() || !win::down(self.main_key()) {
             if !self.sure.get() {
                 self.leave();
             }
@@ -379,14 +505,19 @@ impl App {
             return;
         }
         if self.mic.borrow().is_none() {
-            let _ = self.engine.send(Ask::Wake);
-            *self.mic.borrow_mut() = Some(Mic::open(self.test.clone()));
+            if self.turning.get() && !turn::here(&tongues::folder()) {
+                self.spoil();
+                self.notice.say(t("الترجمة بتنزل مرة واحدة: الإعدادات، وبعدها اللغات", "The translation is brought once: Settings, then Languages"), 3600);
+                return;
+            }
+            let _ = self.engine.send(Ask::Wake(self.turning.get()));
+            *self.mic.borrow_mut() = Some(Mic::open(self.test.clone(), None));
         }
         if ms < 340 {
             return;
         }
         if !self.sure.replace(true) {
-            if let Trigger::Alone(k) = self.trigger.get() {
+            if let (Trigger::Alone(k), false) = (self.trigger.get(), self.turning.get()) {
                 *self.shield.borrow_mut() = Some(Shield::new(k));
             }
             if win::down(VK_MENU) {
@@ -394,8 +525,16 @@ impl App {
             }
             self.timer(WATCH, 200);
         }
+        self.comes_in();
+    }
+
+    /// The orb, once sound is truly coming in; or a word about why it is not.
+    fn comes_in(&self) {
         let (live, failed) = self.mic.borrow().as_ref().map_or((false, true), |m| (m.live(), m.failed()));
         if failed {
+            if self.free.replace(false) {
+                let _ = self.engine.send(Ask::Enough);
+            }
             self.leave();
             self.notice.say(t("مش لاقي مايك شغال. بص على إعدادات المايك في ويندوز", "No working microphone. Check Windows' microphone settings"), 3600);
         } else if live {
@@ -413,6 +552,7 @@ impl App {
         }
         self.stop(HOLD);
         self.shield.take();
+        self.wanted.set(self.turning.get());
         self.timer(TAIL, 320);
     }
 
@@ -429,23 +569,25 @@ impl App {
             return;
         }
         self.ball.set(State::Think);
-        let _ = self.engine.send(Ask::Clip(pcm, kept::lang()));
+        let _ = self.engine.send(Ask::Clip(pcm, kept::lang(), self.wanted.get()));
     }
 
     // ---- The words ----
 
-    fn heard(&self, r: Result<String, String>) {
+    fn heard(&self, r: Result<String, String>, more: bool) {
         match r {
             Err(_) => self.fail(t("حصلت مشكلة في المحرّك. جرّب تاني", "The engine had a problem. Try again"), 3200),
             Ok(s) if s.trim().is_empty() => self.fail(t("ماسمعتش كلام", "I heard no words"), 1800),
             Ok(s) => {
                 let s = s.trim().to_string();
+                // The next sentence comes after it, not against it.
+                let laid = if more { format!("{s} ") } else { s.clone() };
                 let time = unsafe {
                     let mut n = std::mem::zeroed();
                     GetLocalTime(&mut n);
                     format!("{}:{:02}", n.wHour, n.wMinute)
                 };
-                let ok = win::copy(self.core, &s);
+                let ok = win::copy(self.core, &laid);
                 {
                     let mut said = self.said.borrow_mut();
                     said.push_front((s, time));
@@ -473,9 +615,29 @@ impl App {
             }
             return;
         }
+        // Another window is in front than the one that was spoken to, or a box for a password: the words wait to be pasted by hand.
+        if self.target.get() != 0 && win::front() != self.target.get() || win::secret() {
+            self.target.set(if self.free.get() { win::front() } else { 0 });
+            self.ball_away();
+            if win::secret() {
+                self.notice.say(t("دي خانة باسورد، فالكلام منسوخ بس", "This is a password box, so the words are only copied"), 3400);
+                return;
+            }
+            self.notice.say(t("النافذة اتغيرت، فالكلام منسوخ. الصقه بـ Ctrl + V", "You changed windows, so it is only copied. Paste it with Ctrl + V"), 3400);
+            return;
+        }
         win::paste();
         if !self.shown.get() {
             self.ball.set(State::Done);
+        }
+        if self.unsure.replace(false) {
+            self.notice.say(t("راجع المواعيد في الترجمة دي", "Check the hours in this translation"), 3400);
+        }
+    }
+
+    fn ball_away(&self) {
+        if !self.shown.get() {
+            self.ball.set(State::Away);
         }
     }
 
@@ -497,6 +659,7 @@ impl App {
         }
         p.before.clear();
         p.text.clear();
+        p.lines.clear();
         drop(p);
         self.next();
         self.face.paper();
@@ -520,6 +683,26 @@ impl App {
         let _ = self.engine.send(Ask::File(f, kept::lang()));
     }
 
+    /// A choice about what is heard was changed.
+    pub fn anew(&self) {
+        let _ = self.engine.send(Ask::Anew);
+    }
+
+    /// A pack of languages, or the translation.
+    pub fn bring(&self, pack: usize) {
+        if self.coming.get().is_some() {
+            return;
+        }
+        self.coming.set(Some((pack, 0.0)));
+        self.face.say("");
+        let to = self.post();
+        std::thread::spawn(move || {
+            let tell = |d: f32| to.send(Event::Tongue(pack, Ok(d.min(0.99))));
+            let r = if pack == TURN { turn::bring(tell) } else { tongues::bring(pack, tell) };
+            to.send(Event::Tongue(pack, r.map(|_| 1.0)));
+        });
+    }
+
     pub fn stop_paper(&self) {
         self.paper.borrow_mut().queue.clear();
         let _ = self.engine.send(Ask::Stop);
@@ -540,7 +723,7 @@ impl App {
         self.face.refresh();
     }
 
-    fn filed(&self, r: Result<(String, Lang, f64, Duration), String>, whole: bool) {
+    fn filed(&self, r: Result<job::Written, String>, whole: bool) {
         let mut p = self.paper.borrow_mut();
         p.done = 1.0;
         p.note = match r {
@@ -548,7 +731,9 @@ impl App {
                 p.text = p.before.clone();
                 format!("«{}» {}", p.name, t("مش صوت أقدر أفتحه", "is not a sound I can open"))
             }
-            Ok((text, lang, seconds, took)) => {
+            Ok((text, lines, lang, seconds, took)) => {
+                // The times of two recordings one after the other would mean nothing.
+                p.lines = if p.before.is_empty() { lines } else { Vec::new() };
                 let empty = text.is_empty();
                 p.lang = lang;
                 p.before += &text;
@@ -681,7 +866,32 @@ impl App {
 
     fn event(&self, e: Event) {
         match e {
-            Event::Engine(job::Told::Clip(r)) => self.heard(r),
+            Event::Engine(job::Told::Clip(r)) => {
+                self.unsure.set(r.as_ref().is_ok_and(|r| !r.1));
+                self.heard(r.map(|r| r.0), false);
+            }
+            Event::Engine(job::Told::Said(s)) => self.heard(Ok(s), true),
+            Event::Engine(job::Told::Over) => {
+                // By itself, after a silence; or after the last words.
+                if self.free.replace(false) {
+                    self.stop(HOLD);
+                    if let Some(m) = self.mic.take() {
+                        m.leave();
+                    }
+                    self.shown.set(false);
+                }
+                self.ball.rest();
+            }
+            Event::Tongue(p, r) => {
+                self.coming.set(None);
+                match r {
+                    Ok(d) if d < 1.0 => self.coming.set(Some((p, d))),
+                    Ok(_) => self.anew(),
+                    Err(update::Why::Damaged) => self.face.say(t("اللغة وصلت ناقصة، فماركّبتهاش. جرّب تاني", "The language arrived damaged, so it was not used. Try again")),
+                    Err(_) => self.face.say(t("مفيش نت دلوقتي. جرّب بعد شوية", "No internet now. Try again in a while")),
+                }
+                self.face.refresh();
+            }
             Event::Engine(job::Told::Part(d, s, l)) => self.part(d, s, l),
             Event::Engine(job::Told::File(r, whole)) => self.filed(r, whole),
             Event::Update(u) => self.told(u),
@@ -731,13 +941,20 @@ unsafe extern "system" fn core_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             }
             return unsafe { DefWindowProcW(h, m, w, l) };
         }
+        WM_HOTKEY if a.turning.get() && !a.sure.get() => {
+            // Ctrl + Alt + the key that was chosen.
+            a.leave();
+            a.turning.set(false);
+            a.after.set(true);
+            a.down(false);
+        }
         WM_HOTKEY if !a.held.get() => a.down(false),
         WM_TIMER => match w {
             HOLD => a.hold(),
             TAIL => a.write(),
             PASTE => a.paste(),
             WATCH => {
-                if a.sure.get() && !a.ending.get() && (!win::down(a.trigger.get().vk()) || a.since.get().elapsed() > Duration::from_secs(300)) {
+                if a.sure.get() && !a.ending.get() && (!win::down(a.main_key()) || a.since.get().elapsed() > Duration::from_secs(300)) {
                     a.held.set(false);
                     a.let_go();
                 }

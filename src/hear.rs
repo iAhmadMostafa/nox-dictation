@@ -2,71 +2,96 @@
 
 use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
+use crate::kept;
+use crate::mine::{LEAN, Mine};
+use crate::tongues::{self, ARABIC, ENGLISH, Lang, PACKS};
+use crate::turn::{self, Turner};
 use tinyasr::{Models, Transcription, lid};
 
 /// Five seconds, the step a recording is read in.
 pub const BIT: usize = 5 * 16_000;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Lang {
-    Ar,
-    En,
-}
-
 pub struct Engine {
     dir: PathBuf,
-    ar: OnceCell<Models>,
-    en: OnceCell<Models>,
+    models: Vec<OnceCell<Models>>,
     which: OnceCell<Option<lid::Model>>,
+    turner: OnceCell<Option<Turner>>,
+    apart: Vec<&'static str>,
+    mine: Mine,
 }
 
 impl Engine {
     pub fn new(dir: &Path) -> Engine {
-        Engine { dir: dir.into(), ar: OnceCell::new(), en: OnceCell::new(), which: OnceCell::new() }
+        let models = PACKS.iter().map(|_| OnceCell::new()).collect();
+        Engine { dir: dir.into(), models, which: OnceCell::new(), turner: OnceCell::new(), apart: tongues::told_apart(dir), mine: Mine::read(&kept::words()) }
     }
 
     /// Each language is loaded the first time it is spoken.
     pub fn load(&self, lang: Lang) -> Result<&Models, &'static str> {
-        let (slot, file) = match lang {
-            Lang::Ar => (&self.ar, "ar.tzf"),
-            Lang::En => (&self.en, "en-ru-uk.tzf"),
-        };
+        let slot = &self.models[lang.it().pack];
         if slot.get().is_none() {
-            ahead(&self.dir.join(file));
-            let mut m = Models::load_file(self.dir.join(file), self.dir.join("silero_vad.onnx"))?;
+            let file = tongues::file(&self.dir, lang.it().pack);
+            ahead(&file);
+            let mut m = Models::load_file(file, self.dir.join("silero_vad.onnx"))?;
             m.set_threads(threads());
+            // Paragraphs in what is long. Without its file, only the speaker's own silences make them.
+            let _ = m.set_para_file(Some(&self.dir.join("tinypar.tpar")));
             let _ = slot.set(m);
         }
         slot.get().ok_or("not loaded")
     }
 
-    /// Arabic or English? English only when it is clearly that: Arabic full of English terms is Arabic, and its model writes
-    /// them. Measured: English speech 0.35 and more, an English term said among Arabic 0.04 and less.
+    fn which(&self) -> Option<&lid::Model> {
+        self.which
+            .get_or_init(|| {
+                let mut m = lid::Model::from_bytes(&std::fs::read(self.dir.join("tinylid.bin")).ok()?).ok()?;
+                m.set_vad(&std::fs::read(self.dir.join("silero_vad.onnx")).ok()?).ok()?;
+                m.set_threads(threads());
+                Some(m)
+            })
+            .as_ref()
+    }
+
+    /// Which language? Another than Arabic only when it is clearly that: Arabic full of English terms is Arabic, and its model
+    /// writes them. Measured: English speech 0.35 and more, an English term said among Arabic 0.04 and less.
     pub fn spoken(&self, pcm: &[f32]) -> Lang {
-        let which = self.which.get_or_init(|| {
-            let mut m = lid::Model::from_bytes(&std::fs::read(self.dir.join("tinylid.bin")).ok()?).ok()?;
-            m.set_vad(&std::fs::read(self.dir.join("silero_vad.onnx")).ok()?).ok()?;
-            m.set_threads(threads());
-            Some(m)
-        });
-        match which.as_ref().and_then(|m| m.detect(pcm, &["ar", "en"])) {
-            Some((code, sure)) if code == "en" && sure >= 0.2 => Lang::En,
-            _ => Lang::Ar,
+        match self.which().and_then(|m| m.detect(pcm, &self.apart)) {
+            Some((code, sure)) => match Lang::of(code.split('-').next().unwrap_or("")) {
+                Some(l) if l == ENGLISH && sure >= 0.2 || sure >= 0.5 => l,
+                _ => ARABIC,
+            },
+            None => ARABIC,
         }
+    }
+
+    /// What turns Arabic into English; nothing when it was never brought.
+    pub fn turner(&self) -> Option<&Turner> {
+        self.turner.get_or_init(|| turn::here(&self.dir).then(|| Turner::load(&self.dir, threads())).flatten()).as_ref()
+    }
+
+    /// Where somebody speaks in it: from, to.
+    pub fn speech(&self, pcm: &[f32]) -> Vec<(usize, usize)> {
+        self.which().and_then(|m| m.speech_ranges(pcm)).unwrap_or_default()
     }
 
     /// Something short, said just now. Whole, at once: given in parts, the engine can lose the first word.
     pub fn clip(&self, pcm: &[f32], lang: Option<Lang>) -> Result<(String, Lang), String> {
         let lang = lang.unwrap_or_else(|| self.spoken(pcm));
-        let mut p = Paper::new(self.load(lang)?, lang)?;
+        let mut p = self.paper(lang)?;
         p.push(pcm);
-        Ok((p.end(), lang))
+        Ok((p.end().0, lang))
+    }
+
+    pub fn paper(&self, lang: Lang) -> Result<Paper<'_>, String> {
+        let mut t = Transcription::new(self.load(lang)?, if lang == ARABIC { "ar-EG" } else { lang.it().code }, 4)?;
+        t.set_context_phrases(&self.mine.expected(lang == ARABIC), LEAN);
+        Ok(Paper { t, mine: &self.mine, text: String::new(), end: 0.0, run: 0, lines: Vec::new() })
     }
 }
 
 /// Reads a file through once, in large steps, so that Windows has it at hand. The engine reads its model in thousands of small
 /// steps, to hold little of it at a time: from a turning disk that took up to 19 seconds the first time (measured).
-fn ahead(file: &Path) {
+pub fn ahead(file: &Path) {
     use std::io::Read;
     if let Ok(mut f) = std::fs::File::open(file) {
         let mut b = vec![0u8; 4 << 20];
@@ -79,48 +104,123 @@ fn threads() -> usize {
     (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 4)
 }
 
+/// Words that are on the screen together, in a file of subtitles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub from: f32,
+    pub to: f32,
+    pub text: String,
+}
+
 /// The words of one recording, as they come.
 pub struct Paper<'m> {
     t: Transcription<'m>,
-    pub text: String,
+    mine: &'m Mine,
+    text: String,
     end: f32,
     run: usize,
+    lines: Vec<Line>,
 }
 
-impl<'m> Paper<'m> {
-    pub fn new(m: &'m Models, lang: Lang) -> Result<Paper<'m>, String> {
-        let t = Transcription::new(m, if lang == Lang::En { "en" } else { "ar-EG" }, 4)?;
-        Ok(Paper { t, text: String::new(), end: 0.0, run: 0 })
-    }
-
+impl Paper<'_> {
     pub fn push(&mut self, pcm: &[f32]) {
         self.t.push(pcm);
         self.drain();
     }
 
-    pub fn end(mut self) -> String {
-        self.t.finish();
-        self.drain();
-        self.text
+    /// The words so far.
+    pub fn now(&self) -> &str {
+        &self.text
     }
 
-    /// A new paragraph where the speaker was silent for more than two seconds after a whole sentence, or after a long one.
+    pub fn lines(&self) -> Vec<Line> {
+        let mut all: Vec<Line> = Vec::new();
+        for l in &self.lines {
+            match all.last_mut() {
+                // A word or two left over from the line before go back to it.
+                Some(p) if l.to - l.from < 1.2 && l.from - p.to < 0.8 && l.to - p.from < 8.0 && !p.text.ends_with(['.', '؟', '?', '!']) => {
+                    p.text = format!("{} {}", p.text, l.text);
+                    p.to = l.to;
+                }
+                _ => all.push(l.clone()),
+            }
+        }
+        all.iter_mut().for_each(|l| l.text = self.mine.mend(&l.text));
+        all
+    }
+
+    pub fn end(mut self) -> (String, Vec<Line>) {
+        self.t.finish();
+        self.drain();
+        let l = self.lines();
+        (self.text, l)
+    }
+
+    /// A new paragraph where the engine asks for one, or where the speaker was silent for more than two seconds after a whole
+    /// sentence, or after a long one.
     fn drain(&mut self) {
         while let Some(words) = self.t.next() {
+            let mut piece = String::new();
             for w in words {
-                if !self.text.is_empty() {
-                    let whole = self.text.ends_with(['.', '؟', '?', '!']);
+                let before = if piece.is_empty() { &self.text } else { &piece };
+                let (none, fresh, whole) = (before.is_empty(), before.ends_with('\n'), before.ends_with(['.', '؟', '?', '!', '。', '।']));
+                if w.text.trim().is_empty() {
+                    if !none && !fresh {
+                        piece.push_str(if w.text.contains("\n\n") { "\r\n\r\n" } else { "\r\n" });
+                        self.run = 0;
+                    }
+                    continue;
+                }
+                if !none && !fresh {
                     if whole && (w.start - self.end > 2.0 || self.run > 500) {
-                        self.text.push_str("\r\n\r\n");
+                        piece.push_str("\r\n\r\n");
                         self.run = 0;
                     } else if !w.join {
-                        self.text.push(' ');
+                        piece.push(' ');
                     }
                 }
                 self.run += w.text.chars().count() + 1;
-                self.text.push_str(&w.text);
+                piece.push_str(&w.text);
+                match self.lines.last_mut() {
+                    // Two short lines of a screen at most, for as long as they can be read.
+                    Some(l) if !whole && w.start - l.to < 0.8 && w.end - l.from < 6.0 && l.text.chars().count() + w.text.chars().count() < 72 => {
+                        if !w.join {
+                            l.text.push(' ');
+                        }
+                        l.text.push_str(&w.text);
+                        l.to = w.end;
+                    }
+                    _ => self.lines.push(Line { from: w.start, to: w.end, text: w.text.clone() }),
+                }
                 self.end = w.end;
             }
+            self.text += &self.mine.mend(&piece);
         }
+    }
+}
+
+/// A file of subtitles, as every player reads it.
+pub fn subtitles(lines: &[Line]) -> String {
+    let at = |t: f32| {
+        let ms = (t.max(0.0) as f64 * 1000.0).round() as u64;
+        format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+    };
+    let mut o = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        // Long enough to be read, and gone before the next.
+        let to = l.to.max(l.from + 1.0).min(lines.get(i + 1).map_or(f32::MAX, |n| n.from.max(l.from + 0.1)));
+        o += &format!("{}\r\n{} --> {}\r\n{}\r\n\r\n", i + 1, at(l.from), at(to), l.text);
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitles_as_players_read_them() {
+        let l = |from, to, text: &str| Line { from, to, text: text.into() };
+        assert_eq!(subtitles(&[l(0.5, 0.7, "أهلًا"), l(1.2, 3.0, "بيك"), l(3661.25, 3664.0, "x")]), "1\r\n00:00:00,500 --> 00:00:01,200\r\nأهلًا\r\n\r\n2\r\n00:00:01,200 --> 00:00:03,000\r\nبيك\r\n\r\n3\r\n01:01:01,250 --> 01:01:04,000\r\nx\r\n\r\n");
     }
 }

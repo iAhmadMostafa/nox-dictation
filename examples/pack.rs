@@ -72,7 +72,7 @@ fn main() {
     let exe = out.join(nox::setup::EXE);
     fs::copy(&a[0], &exe).unwrap();
     dress(&exe);
-    let mut files: Vec<(String, Vec<u8>)> = ["ar.tzf.gz", "en-ru-uk.tzf.gz", "tinylid.bin.gz", "silero_vad.onnx.gz"].iter().map(|n| (format!("engine/{n}"), fs::read(models.join(n)).unwrap())).collect();
+    let mut files: Vec<(String, Vec<u8>)> = ["ar.tzf.gz", "en-ru-uk.tzf.gz", "tinylid.bin.gz", "silero_vad.onnx.gz", "tinypar.tpar.gz"].iter().map(|n| (format!("engine/{n}"), fs::read(models.join(n)).unwrap())).collect();
     for (name, from) in [("LICENSE.txt", "LICENSE"), ("NOTICES.txt", "NOTICES.txt")] {
         files.push((name.into(), fs::read(from).unwrap()));
     }

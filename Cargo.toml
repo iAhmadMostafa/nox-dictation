@@ -1,6 +1,6 @@
 [package]
 name = "nox-dictation"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Hold a key, speak Arabic or English, let go: the words are written where you were. On your own computer, with nothing sent anywhere."
@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 tinyasr = { path = "engine" }
+tinytranslate = { path = "translate" }
 miniz_oxide = { version = "0.9", features = ["with-alloc"] }
 
 [dependencies.windows-sys]

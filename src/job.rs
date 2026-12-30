@@ -1,25 +1,44 @@
 //! The engine's own thread. It is woken when somebody begins to speak and lets everything go after twenty idle seconds:
 //! nothing heavy stays while nobody speaks.
 
-use crate::hear::{BIT, Engine, Lang, Paper};
+use crate::hear::{BIT, Engine, Line};
 use crate::sound::Sound;
+use crate::tongues::{ARABIC, Lang};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 pub enum Ask {
-    Wake,
-    Clip(Vec<i16>, Option<Lang>),
+    /// Somebody begins to speak; `true`: to have it in English.
+    Wake(bool),
+    /// With `true`, Arabic is written in English.
+    Clip(Vec<i16>, Option<Lang>, bool),
+    /// Hands free: from here on the microphone's sound comes piece by piece, and each sentence goes out as it is finished.
+    Free(Option<Lang>),
+    More(Vec<i16>),
+    /// Hands free is over; what was said last is still to be written.
+    Enough,
     File(PathBuf, Option<Lang>),
+    /// Stop writing a recording.
     Stop,
+    /// A choice was changed (a language, somebody's words): what is loaded is read again.
+    Anew,
 }
 
+/// A recording's words: all of them, the same in lines with their times, its language, its length and how long it took.
+pub type Written = (String, Vec<Line>, Lang, f64, Duration);
+
 pub enum Told {
-    Clip(Result<String, String>),
+    /// With `false`, an hour that was said is not in the translation.
+    Clip(Result<(String, bool), String>),
+    /// One sentence of hands free.
+    Said(String),
+    /// Hands free has ended: it was asked to, or nobody spoke for a while.
+    Over,
     /// How much is done, 0 to 1, and the words so far.
     Part(f32, String, Lang),
     /// All of it; or, with `false`, what there was when it was stopped.
-    File(Result<(String, Lang, f64, Duration), String>, bool),
+    File(Result<Written, String>, bool),
 }
 
 pub fn start(models: PathBuf, tell: impl Fn(Told) + Send + 'static) -> Sender<Ask> {
@@ -29,39 +48,136 @@ pub fn start(models: PathBuf, tell: impl Fn(Told) + Send + 'static) -> Sender<As
 }
 
 fn run(models: &Path, asked: &Receiver<Ask>, tell: &dyn Fn(Told)) {
-    let mut held: Option<Engine> = None;
+    let (mut held, mut free): (Option<Engine>, Option<Free>) = (None, None);
     loop {
         let a = match &held {
             None => asked.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(_) => asked.recv_timeout(Duration::from_secs(20)),
         };
         match a {
-            Err(RecvTimeoutError::Timeout) => held = None,
+            Err(RecvTimeoutError::Timeout) | Ok(Ask::Anew) => held = None,
             Err(_) => return,
             Ok(Ask::Stop) => {}
-            Ok(a) => {
-                let e = held.get_or_insert_with(|| Engine::new(models));
-                match a {
-                    Ask::Wake => drop(e.load(Lang::Ar)),
-                    Ask::Clip(pcm, l) => tell(clip(e, &pcm, l)),
-                    Ask::File(f, l) => file(e, &f, l, asked, tell),
-                    Ask::Stop => {}
+            Ok(Ask::File(f, l)) => {
+                if file(held.get_or_insert_with(|| Engine::new(models)), &mut free, &f, l, asked, tell) {
+                    held = None;
+                }
+            }
+            Ok(a) => said(held.get_or_insert_with(|| Engine::new(models)), &mut free, a, tell),
+        }
+    }
+}
+
+/// What comes from the microphone; it goes before a recording that is being written.
+fn said(e: &Engine, free: &mut Option<Free>, a: Ask, tell: &dyn Fn(Told)) {
+    match a {
+        Ask::Wake(turn) => {
+            let _ = e.load(ARABIC);
+            if turn {
+                e.turner();
+            }
+        }
+        Ask::Clip(pcm, l, turn) => tell(Told::Clip(e.clip(&floats(&pcm), l).and_then(|(s, l)| match (turn && l == ARABIC && !s.trim().is_empty()).then(|| e.turner()).flatten() {
+            Some(t) => Ok(t.turn(&s)),
+            None if turn && l == ARABIC && !s.trim().is_empty() => Err("no translation".into()),
+            None => Ok((s, true)),
+        }))),
+        Ask::Free(l) => *free = Some(Free { lang: l, pcm: Vec::new(), looked: 0, still: 0 }),
+        Ask::More(pcm) => {
+            if let Some(f) = free {
+                f.pcm.extend(floats(&pcm));
+                if !f.look(e, tell) {
+                    *free = None;
+                    tell(Told::Over);
+                }
+            }
+        }
+        Ask::Enough => {
+            if let Some(mut f) = free.take() {
+                f.write(e, tell);
+                tell(Told::Over);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn floats(pcm: &[i16]) -> Vec<f32> {
+    pcm.iter().map(|&v| v as f32 / 32768.0).collect()
+}
+
+/// Hands free: the sound since the last sentence that was written.
+struct Free {
+    lang: Option<Lang>,
+    pcm: Vec<f32>,
+    /// How much of it there was when it was last looked at.
+    looked: usize,
+    /// How long nobody has spoken, in samples.
+    still: usize,
+}
+
+const SECOND: usize = 16_000;
+/// So long a silence ends a sentence: the breath inside one is shorter.
+const REST: usize = SECOND * 11 / 10;
+/// Nobody speaks: it closes by itself.
+const ENOUGH: usize = SECOND * 8;
+/// Longer than this without a rest, it is written up to the last breath.
+const LONGEST: usize = SECOND * 25;
+
+impl Free {
+    /// Is a sentence finished? False when nobody has spoken for a while.
+    fn look(&mut self, e: &Engine, tell: &dyn Fn(Told)) -> bool {
+        if self.pcm.len() < self.looked + SECOND * 3 / 10 {
+            return true;
+        }
+        let new = self.pcm.len() - self.looked;
+        let said = e.speech(&self.pcm);
+        self.looked = self.pcm.len();
+        match said.last() {
+            None => {
+                self.still += new;
+                // Half a second is kept, for the beginning of the next word.
+                self.pcm.drain(..self.pcm.len().saturating_sub(SECOND / 2));
+                self.looked = self.pcm.len();
+            }
+            Some(&(_, end)) if self.pcm.len() - end >= REST => {
+                self.still = self.pcm.len() - end;
+                self.write(e, tell);
+            }
+            Some(_) => {
+                self.still = 0;
+                if self.pcm.len() > LONGEST {
+                    // The longest breath in its second half.
+                    let cut = said.windows(2).filter(|w| w[0].1 > LONGEST / 2).max_by_key(|w| w[1].0 - w[0].1).map_or(self.pcm.len(), |w| (w[0].1 + w[1].0) / 2);
+                    let rest = self.pcm.split_off(cut);
+                    self.write(e, tell);
+                    self.pcm = rest;
+                }
+            }
+        }
+        self.still < ENOUGH
+    }
+
+    fn write(&mut self, e: &Engine, tell: &dyn Fn(Told)) {
+        let pcm = std::mem::take(&mut self.pcm);
+        self.looked = 0;
+        if pcm.len() > SECOND * 3 / 10 && !e.speech(&pcm).is_empty() {
+            if let Ok((s, _)) = e.clip(&pcm, self.lang) {
+                if !s.trim().is_empty() {
+                    tell(Told::Said(s.trim().into()));
                 }
             }
         }
     }
 }
 
-fn clip(e: &Engine, pcm: &[i16], lang: Option<Lang>) -> Told {
-    let f: Vec<f32> = pcm.iter().map(|&v| v as f32 / 32768.0).collect();
-    Told::Clip(e.clip(&f, lang).map(|r| r.0))
-}
-
 /// A recording, a few seconds at each step, so that something dictated meanwhile goes in between.
-fn file(e: &Engine, path: &Path, lang: Option<Lang>, asked: &Receiver<Ask>, tell: &dyn Fn(Told)) {
+/// True: a choice was changed meanwhile.
+fn file(e: &Engine, free: &mut Option<Free>, path: &Path, lang: Option<Lang>, asked: &Receiver<Ask>, tell: &dyn Fn(Told)) -> bool {
+    let mut anew = false;
     let began = Instant::now();
     let mut waiting = Vec::new();
-    let r = (|| -> Result<(String, Lang, f64, bool), String> {
+    let r = (|| -> Result<(Written, bool), String> {
         let mut sound = Sound::open(path)?;
         let (mut left, mut over, mut count, mut told): (Vec<f32>, _, _, Option<Instant>) = (Vec::new(), false, 0usize, None);
         // Its language is asked of its first minute.
@@ -72,7 +188,8 @@ fn file(e: &Engine, path: &Path, lang: Option<Lang>, asked: &Receiver<Ask>, tell
             }
         }
         let lang = lang.unwrap_or_else(|| e.spoken(&left));
-        let mut paper = Paper::new(e.load(lang)?, lang)?;
+        let mut paper = e.paper(lang)?;
+        let done = |(text, lines): (String, Vec<Line>), count: usize| (text, lines, lang, count as f64 / SECOND as f64, began.elapsed());
         loop {
             while !over && left.len() < BIT {
                 match sound.next()? {
@@ -82,33 +199,34 @@ fn file(e: &Engine, path: &Path, lang: Option<Lang>, asked: &Receiver<Ask>, tell
             }
             while let Ok(a) = asked.try_recv() {
                 match a {
-                    Ask::Clip(pcm, l) => tell(clip(e, &pcm, l)),
-                    Ask::Stop => return Ok((paper.text, lang, count as f64 / 16000.0, false)),
+                    Ask::Stop => return Ok((done((paper.now().into(), paper.lines()), count), false)),
+                    Ask::Anew => anew = true,
                     Ask::File(..) => waiting.push(a),
-                    Ask::Wake => {}
+                    a => said(e, free, a, tell),
                 }
             }
             let n = left.len().min(BIT);
             if n == 0 {
-                return Ok((paper.end(), lang, count as f64 / 16000.0, true));
+                return Ok((done(paper.end(), count), true));
             }
             paper.push(&left[..n]);
             left.drain(..n);
             count += n;
             if told.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
                 told = Some(Instant::now());
-                let done = if sound.length > 0.0 { (count as f64 / 16000.0 / sound.length).min(0.99) } else { 0.0 };
-                tell(Told::Part(done as f32, paper.text.clone(), lang));
+                let done = if sound.length > 0.0 { (count as f64 / SECOND as f64 / sound.length).min(0.99) } else { 0.0 };
+                tell(Told::Part(done as f32, paper.now().into(), lang));
             }
         }
     })();
     tell(match r {
-        Ok((t, l, s, whole)) => Told::File(Ok((t, l, s, began.elapsed())), whole),
+        Ok((w, whole)) => Told::File(Ok(w), whole),
         Err(e) => Told::File(Err(e), true),
     });
     for a in waiting {
         if let Ask::File(f, l) = a {
-            file(e, &f, l, asked, tell);
+            anew |= file(e, free, &f, l, asked, tell);
         }
     }
+    anew
 }
