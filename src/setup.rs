@@ -224,7 +224,7 @@ fn home_size(d: &Path) -> u64 {
 /// First step of taking it off: a program cannot delete itself, so a copy of it does, from the folder for passing files.
 pub fn uninstall() {
     let ar = crate::words::arabic();
-    let ask = if ar { "أشيل Nox Dictation من جهازك؟\r\nهيتشال هو والنموذج وإعداداته كلها." } else { "Remove Nox Dictation from this computer?\r\nThe program, its models and its settings will all go." };
+    let ask = if ar { "إزالة Nox Dictation من هذا الجهاز؟\r\nسيُحذف البرنامج وملفاته وإعداداته." } else { "Remove Nox Dictation from this computer?\r\nThe app, its files and its settings will be deleted." };
     let style = MB_OKCANCEL | MB_ICONQUESTION | if ar { MB_RTLREADING | MB_RIGHT } else { 0 };
     if unsafe { MessageBoxW(null_mut(), w(ask).as_ptr(), w(NAME).as_ptr(), style) } != IDOK {
         return;

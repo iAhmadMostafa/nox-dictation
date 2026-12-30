@@ -33,6 +33,8 @@ enum Page {
 enum Kind {
     /// The one thing to do here.
     Full,
+    /// The same with a round light before its words: this one listens.
+    Record,
     Quiet,
     /// An arrow, back the way one came.
     Back,
@@ -93,6 +95,15 @@ const LOOKS: u16 = 1031;
 const UPDATE: u16 = 1032;
 const SAID: u16 = 1040;
 const INSTALL: u16 = 1050;
+const RECORD: u16 = 1070;
+const DONE: u16 = 1071;
+const MORE: u16 = 1072;
+const AS_SAID: u16 = 1073;
+const IN_ENGLISH: u16 = 1074;
+const ORIGINAL: u16 = 1075;
+const TURNED: u16 = 1076;
+const SECOND: u16 = 1077;
+const GET: u16 = 1078;
 const SMALL: u16 = 1060;
 const SHUT: u16 = 1061;
 /// One for each place in the list of languages: the same buttons stay while the list is turned.
@@ -120,6 +131,10 @@ pub struct Face {
     edit_lang: Cell<Option<(bool, bool)>>,
     /// Which part of the list of languages is shown.
     part: Cell<usize>,
+    /// English was chosen while its files were not here yet: it is taken once they are.
+    wait: Cell<bool>,
+    /// The box is being filled by the program, not by somebody.
+    filling: Cell<bool>,
     /// Which of the last words was just copied; or 9 for the whole paper.
     copied: Cell<Option<u16>>,
     note: RefCell<String>,
@@ -164,6 +179,28 @@ impl Lay {
         wide(s, ACTION) + crate::paint::s(40.0)
     }
 
+    /// A few choices in one capsule, one of them taken. Gives back its width.
+    fn few(&mut self, x: i32, top: i32, name: &str, all: &[(u16, &str, bool)]) -> i32 {
+        let ws: Vec<i32> = all.iter().map(|c| wide(c.1, ACTION) + s(26.0)).collect();
+        let whole = Self::few_room(all);
+        let (l, b) = (self.l, self.at(x, top, whole, s(40.0)));
+        self.draw.push(Draw::Round(b, 99.0, l.card));
+        self.draw.push(Draw::Ring(b, 99.0, l.line));
+        let mut x = x + s(4.0);
+        for (c, w) in all.iter().zip(ws) {
+            let r = self.at(x, top + s(4.0), w, s(32.0));
+            let k = self.touch(c.0, Kind::Pick, c.1, r, c.2, l.page);
+            k.under = bx(b.x - r.x, b.y - r.y, b.w, b.h);
+            k.name = format!("{name}: {}{}", c.1, if c.2 { t("، محدد", ", selected") } else { "" });
+            x += w;
+        }
+        whole
+    }
+
+    fn few_room(all: &[(u16, &str, bool)]) -> i32 {
+        all.iter().map(|c| wide(c.1, ACTION) + s(26.0)).sum::<i32>() + s(8.0)
+    }
+
     /// A key as it looks on the keyboard. Gives back its width.
     fn cap(&mut self, name: &str, x: i32, y: i32) -> i32 {
         let (h, r) = (s(26.0), 7.0 * scale());
@@ -188,7 +225,7 @@ impl Face {
                 // Opened again while a recording is being written, it opens on that.
                 let page = if setup { Page::Setup } else if app().paper.borrow().busy { Page::Paper } else { Page::Home };
                 self.page.set(Some(page));
-                let (w, h) = if setup { (s(480.0), s(490.0)) } else { (s(560.0), s(700.0)) };
+                let (w, h) = if setup { (s(480.0), s(490.0)) } else { (s(560.0), s(760.0)) };
                 let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | if setup { 0 } else { WS_THICKFRAME | WS_MAXIMIZEBOX };
                 let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
                 AdjustWindowRectEx(&mut r, style, 0, 0);
@@ -273,67 +310,106 @@ impl Face {
             y.draw.push(Draw::Logo(s(32.0), s(17.0), s(15.0)));
         }
         let (bw, bh, back) = (s(38.0), s(30.0), y.l.page);
-        y.touch(SMALL, Kind::Small, t("صغّر النافذة", "Minimise"), bx(w - s(14.0) - 2 * bw, s(9.0), bw, bh), false, back);
-        y.touch(SHUT, Kind::Shut, t("اقفل النافذة", "Close"), bx(w - s(12.0) - bw, s(9.0), bw, bh), false, back);
+        y.touch(SMALL, Kind::Small, t("تصغير النافذة", "Minimise"), bx(w - s(14.0) - 2 * bw, s(9.0), bw, bh), false, back);
+        y.touch(SHUT, Kind::Shut, t("إغلاق النافذة", "Close"), bx(w - s(12.0) - bw, s(9.0), bw, bh), false, back);
         y
     }
 
     fn home(&self, y: &mut Lay, h: i32) {
         let (pad, l, a) = (s(32.0), y.l, app());
         let inner = y.w - 2 * pad;
+        let line = |y: &mut Lay, top: i32| y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
+        let coming = a.coming.get().filter(|c| c.0 == app::TURN).map(|c| format!("{} {}%", t("يجري تنزيل الترجمة…", "Downloading translation…"), (c.1 * 100.0) as u32));
+
+        // Into the window
         let n = s(150.0);
         let o = y.at(pad - s(27.0), s(22.0), n, n);
         y.draw.push(Draw::Orb(o.x, o.y, n));
         let x = pad + s(118.0);
-        let b = y.at(x, s(52.0), y.w - x - pad, s(38.0));
-        y.text(t("اتكلم، وهو يكتب", "Speak, and it writes"), DISPLAY, b);
-        // «Hold [Alt] and speak, anywhere.»
-        let (hold, then) = (t("اضغط", "Hold"), t("واتكلم في أي مكان.", "and speak, anywhere."));
-        let (hy, hh, gap) = (s(95.0), s(26.0), s(7.0));
-        let w1 = wide(hold, NOTE) + s(2.0);
-        let b = y.at(x, hy, w1, hh);
-        y.text(hold, NOTE, b);
-        let w2 = y.cap(&a.trigger.get().name(), x + w1 + gap, hy);
-        let x3 = x + w1 + w2 + gap * 2;
-        let b = y.at(x3, hy, (y.w - x3 - s(8.0)).max(0), hh);
-        y.text(then, NOTE, b);
-        let b = y.at(x, s(123.0), y.w - x - pad, hh);
-        y.text(t("سيبه لما تخلص، والكلام يتكتب.", "Let go, and the words are there."), NOTE, b);
+        let b = y.at(x, s(28.0), y.w - x - pad, s(38.0));
+        y.text(t("تحدّث بدلًا من الكتابة", "Speak instead of typing"), DISPLAY, b);
+        let b = y.at(x, s(68.0), y.w - x - pad, s(26.0));
+        let note = self.note.borrow();
+        if let Some(c) = &coming {
+            y.draw.push(Draw::Text(c.clone(), NOTE, b, l.blue, Side::Start, false));
+        } else if !note.is_empty() {
+            y.draw.push(Draw::Text(note.clone(), NOTE, b, l.blue, Side::Start, false));
+        } else {
+            y.text(t("سجّل ملاحظة هنا، ثم انسخها أو احفظها.", "Record a note here, then copy or save it."), NOTE, b);
+        }
+        let word = t("تسجيل", "Record");
+        let bw = y.room(word) + s(20.0);
+        let r = y.at(x, s(108.0), bw, s(40.0));
+        y.touch(RECORD, Kind::Record, word, r, false, l.page).name = t("تسجيل ملاحظة صوتية", "Record a voice note").into();
+        let english = a.wants.get() && turn::here(&tongues::folder());
+        y.few(x + bw + s(10.0), s(108.0), t("لغة النص", "Text language"), &[(AS_SAID, t("كما قيل", "As spoken"), !english), (IN_ENGLISH, t("بالإنجليزية", "In English"), english)]);
 
-        let card = bx(pad, s(176.0), inner, s(92.0));
+        // Into any other program
+        let mut top = s(184.0);
+        let b = y.at(pad, top, inner, s(26.0));
+        y.text(t("في أي برنامج آخر", "In any other app"), LABEL, b);
+        top += s(30.0);
+        let (own, second) = (a.trigger.get().name(), a.english.get().name());
+        let twice = format!("{own} ×2");
+        let rows = [
+            (&own, t("اضغط مطوّلًا وتحدّث ليُكتب النص", "Hold and speak to type"), false),
+            (&second, t("اضغط مطوّلًا وتحدّث ليُكتب بالإنجليزية", "Hold, speak Arabic, get English"), true),
+            (&twice, t("ضغطتان لتسجيل متواصل دون ضغط", "Press twice to go hands-free"), false),
+        ];
+        let col = rows.iter().map(|r| wide(r.0, TAG)).max().unwrap_or(0) + s(18.0) + s(14.0);
+        for (key, what, turned) in rows {
+            line(y, top);
+            y.cap(key, pad, top + s(8.0));
+            let mut end = 0;
+            if turned && !turn::here(&tongues::folder()) && coming.is_none() {
+                let word = format!("{} · {} {}", t("تنزيل", "Get"), turn::size().div_ceil(1 << 20), t("م.ب", "MB"));
+                end = y.room(&word) - s(12.0);
+                let r = y.at(y.w - pad - end, top + s(5.0), end, s(32.0));
+                y.touch(GET, Kind::Quiet, &word, r, false, l.page).name = format!("{} {word}", t("ملفات الترجمة إلى الإنجليزية:", "English translation files:"));
+                end += s(8.0);
+            }
+            let b = y.at(pad + col, top + s(8.0), inner - col - end, s(26.0));
+            y.text(what, NOTE, b);
+            top += s(42.0);
+        }
+
+        // From a file
+        top += s(10.0);
+        let card = bx(pad, top, inner, s(76.0));
         y.draw.push(Draw::Round(card, 22.0 * scale(), l.card));
         y.draw.push(Draw::Ring(card, 22.0 * scale(), l.line));
-        let pick = t("اختار ملف", "Choose a file");
+        let pick = t("اختيار ملف", "Choose file");
         let bw = y.room(pick);
         let tw = inner - bw - s(60.0);
-        let b = y.at(pad + s(22.0), card.y + s(18.0), tw, s(28.0));
-        y.text(t("عندك تسجيل؟", "Have a recording?"), ITEM, b);
-        let b = y.at(pad + s(22.0), card.y + s(46.0), tw, s(26.0));
-        y.text(t("ارمي هنا صوت أو فيديو، ويتكتب كله.", "Drop any sound or video here."), NOTE, b);
-        let r = y.at(y.w - pad - s(20.0) - bw, card.y + (card.h - s(40.0)) / 2, bw, s(40.0));
-        y.touch(FILE, Kind::Full, pick, r, false, l.card);
+        let b = y.at(pad + s(22.0), card.y + s(11.0), tw, s(28.0));
+        y.text(t("تحويل ملف إلى نص", "Turn a file into text"), ITEM, b);
+        let b = y.at(pad + s(22.0), card.y + s(38.0), tw, s(26.0));
+        y.text(t("اسحب ملف صوت أو فيديو إلى هنا.", "Drop an audio or video file here."), NOTE, b);
+        let r = y.at(y.w - pad - s(18.0) - bw, card.y + s(18.0), bw, s(40.0));
+        y.touch(FILE, Kind::Quiet, pick, r, false, l.card);
 
-        let foot = h - s(28.0) - s(40.0);
-        let mut top = s(292.0);
+        // What was said last
+        let foot = h - s(22.0) - s(40.0);
+        top = card.y + card.h + s(16.0);
         let b = y.at(pad, top, inner, s(26.0));
-        y.text(t("آخر كلامك", "Your last words"), LABEL, b);
-        top += s(32.0);
+        y.text(t("آخر النصوص", "Recent text"), LABEL, b);
+        top += s(30.0);
         let said = a.said.borrow();
         if said.is_empty() {
-            y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
-            let b = y.at(pad, top + s(10.0), inner, NOTE.room() * 2 + s(6.0));
-            y.lines(t("اللي هتقوله هيبان هنا عشان تنسخه تاني.\nومش بيتحفظ على الجهاز.", "What you say appears here, to copy again.\nIt is not kept on the computer."), NOTE, b);
+            line(y, top);
+            let b = y.at(pad, top + s(8.0), inner, NOTE.room() * 2 + s(6.0));
+            y.lines(t("تظهر هنا آخر خمسة نصوص لنسخها عند الحاجة.\nلا تُحفظ على الجهاز، وتُمحى عند إنهاء البرنامج.", "Your last five texts appear here, ready to copy.\nThey are not saved, and are cleared when you quit."), NOTE, b);
         }
         for (i, (words, time)) in said.iter().enumerate() {
-            if top + s(50.0) > foot - s(8.0) {
+            if top + s(50.0) > foot - s(4.0) {
                 break;
             }
-            y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
+            line(y, top);
             let copied = self.copied.get() == Some(i as u16);
             let r = bx(pad - s(10.0), top + s(3.0), inner + s(20.0), s(45.0));
             let c = y.touch(SAID + i as u16, Kind::Row, &words.replace("\r\n", " "), r, copied, l.page);
-            c.end = if copied { t("اتنسخ", "Copied").into() } else { time.clone() };
-            c.name = format!("{}: {words}", if copied { t("اتنسخ", "Copied") } else { t("انسخ", "Copy") });
+            c.end = if copied { t("تم النسخ", "Copied").into() } else { time.clone() };
+            c.name = format!("{}: {words}", if copied { t("تم النسخ", "Copied") } else { t("نسخ", "Copy") });
             top += s(50.0);
         }
         let set = t("الإعدادات", "Settings");
@@ -341,7 +417,7 @@ impl Face {
         let r = y.at(y.w - pad - bw, foot, bw, s(40.0));
         y.touch(SETTINGS, Kind::Quiet, set, r, false, l.page);
         let b = y.at(pad, foot, inner - bw - s(12.0), s(40.0));
-        y.text(t("كله بيحصل على جهازك.", "Everything stays on this computer."), NOTE, b);
+        y.text(t("تتم المعالجة بالكامل على هذا الجهاز.", "Everything runs on this computer."), NOTE, b);
     }
 
     fn head(&self, y: &mut Lay, title: &str) {
@@ -359,12 +435,26 @@ impl Face {
         let p = app().paper.borrow();
         self.head(y, &p.name);
         let inner = y.w - 2 * pad;
-        let b = y.at(pad, s(64.0), inner, s(26.0));
-        y.text(&p.note, NOTE, b);
-        if p.busy {
-            let bar = bx(pad, s(98.0), inner, s(5.0));
+        // Arabic can be had in English, and gone back from.
+        let still = !p.busy && p.turning.is_none();
+        let mut end = 0;
+        if still && p.arabic() {
+            let all = [(ORIGINAL, t("الأصل", "Original"), !p.side), (TURNED, t("الإنجليزية", "English"), p.side)];
+            end = Lay::few_room(&all);
+            y.few(y.w - pad - end, s(18.0), t("النص المعروض", "Text shown"), &all);
+        }
+        let b = y.at(pad, s(66.0), inner, s(26.0));
+        let coming = app().coming.get().filter(|c| c.0 == app::TURN).map(|c| format!("{} {}%", t("يجري تنزيل الترجمة…", "Downloading translation…"), (c.1 * 100.0) as u32));
+        let _ = end;
+        match coming {
+            Some(c) => y.draw.push(Draw::Text(c, NOTE, b, l.blue, Side::Start, false)),
+            None => y.text(&p.note, NOTE, b),
+        }
+        let far = p.turning.or((p.busy && !p.voice).then_some(p.done));
+        if let Some(d) = far {
+            let bar = bx(pad, s(100.0), inner, s(5.0));
             y.draw.push(Draw::Round(bar, 9.0, l.line));
-            let w = ((inner as f32 * p.done) as i32).max(s(5.0));
+            let w = ((inner as f32 * d) as i32).max(s(5.0));
             let b = y.at(pad, bar.y, w, bar.h);
             y.draw.push(Draw::Round(b, 9.0, l.blue));
         }
@@ -373,18 +463,25 @@ impl Face {
         let mut x = pad;
         let copied = self.copied.get() == Some(9);
         let mut all: Vec<(u16, Kind, &str)> = Vec::new();
-        if p.busy {
-            all.push((STOP, Kind::Quiet, t("وقّف", "Stop")));
-        } else if !p.text.is_empty() {
-            all.push((COPY, Kind::Full, if copied { t("اتنسخ", "Copied") } else { t("انسخ الكلام", "Copy the words") }));
-            all.push((SAVE, Kind::Quiet, t("احفظ كملف", "Save as a file")));
-        } else {
-            all.push((FILE, Kind::Full, t("اختار ملف", "Choose a file")));
+        if p.busy && p.voice {
+            all.push((DONE, Kind::Full, t("إنهاء التسجيل", "Finish")));
+        } else if p.busy {
+            all.push((STOP, Kind::Quiet, t("إيقاف", "Stop")));
+        } else if !p.shown().is_empty() && still {
+            all.push((COPY, Kind::Full, if copied { t("تم النسخ", "Copied") } else { t("نسخ النص", "Copy text") }));
+            all.push((SAVE, Kind::Quiet, t("حفظ في ملف", "Save to file")));
+            if p.voice {
+                all.push((MORE, Kind::Record, t("متابعة التسجيل", "Keep recording")));
+            }
+        } else if still && p.voice {
+            all.push((RECORD, Kind::Record, t("تسجيل", "Record")));
+        } else if still {
+            all.push((FILE, Kind::Full, t("اختيار ملف", "Choose file")));
         }
         for (id, kind, words) in all {
-            let bw = y.room(words);
+            let bw = y.room(words) + if kind == Kind::Record { s(20.0) } else { 0 };
             let r = y.at(x, foot, bw, s(40.0));
-            y.touch(id, kind, words, r, false, l.page);
+            y.touch(id, if id == MORE { Kind::Quiet } else { kind }, words, r, false, l.page);
             x += bw + s(10.0);
         }
     }
@@ -393,84 +490,77 @@ impl Face {
         let (pad, l, a) = (s(32.0), y.l, app());
         self.head(y, t("الإعدادات", "Settings"));
         let inner = y.w - 2 * pad;
-        let mut top = s(78.0);
+        let mut top = s(74.0);
         let row = |y: &mut Lay, top: &mut i32, name: &str, under: &str, end: i32| {
             y.draw.push(Draw::Round(bx(pad, *top, inner, 1), 0.0, l.line));
             let w = inner - end - s(12.0);
-            let b = y.at(pad, *top + s(if under.is_empty() { 24.0 } else { 11.0 }), w, s(26.0));
+            let b = y.at(pad, *top + s(if under.is_empty() { 21.0 } else { 9.0 }), w, s(26.0));
             y.text(name, ITEM, b);
-            let b = y.at(pad, *top + s(37.0), w, s(24.0));
+            let b = y.at(pad, *top + s(34.0), w, s(24.0));
             y.text(under, NOTE, b);
-            *top += s(74.0);
-            *top - s(74.0) + s(17.0)
+            *top += s(68.0);
+            *top - s(68.0) + s(14.0)
         };
-        // The key
-        let (change, choosing) = (t("غيّره", "Change"), a.choosing.get());
-        let word = if choosing { t("إلغاء", "Cancel") } else { change };
-        let (bw, cap) = (y.room(word), a.trigger.get().name());
-        let cw = if choosing { 0 } else { wide(&cap, TAG) + s(18.0) };
-        let under = if choosing { t("اضغط دلوقتي الزرار اللي عايزه", "Press the key you want now") } else { t("اضغطه وإنت بتتكلم، أو دوسه مرتين وسيبه", "Hold it, or tap it twice and let go") };
-        let cy = row(y, &mut top, t("زرار الكلام", "The key"), under, bw + cw + s(10.0));
-        let r = y.at(y.w - pad - bw, cy, bw, s(40.0));
-        y.touch(KEY, if choosing { Kind::Full } else { Kind::Quiet }, word, r, false, l.page).name = format!("{}: {cap}. {word}", t("زرار الكلام", "The key"));
-        if !choosing {
-            y.cap(&cap, y.w - pad - bw - s(10.0) - cw, cy + s(7.0));
-        }
-        // What is heard, and the program's own language
-        let few = |y: &mut Lay, top: &mut i32, name: &str, under: &str, first: u16, all: &[(&str, bool)]| {
-            let ws: Vec<i32> = all.iter().map(|c| wide(c.0, ACTION) + s(26.0)).collect();
-            let whole: i32 = ws.iter().sum::<i32>() + s(8.0);
-            let cy = row(y, top, name, under, whole);
-            let b = y.at(y.w - pad - whole, cy, whole, s(40.0));
-            y.draw.push(Draw::Round(b, 99.0, l.card));
-            y.draw.push(Draw::Ring(b, 99.0, l.line));
-            let mut x = y.w - pad - whole + s(4.0);
-            for (i, (c, w)) in all.iter().zip(ws).enumerate() {
-                let r = y.at(x, cy + s(4.0), w, s(32.0));
-                let k = y.touch(first + i as u16, Kind::Pick, c.0, r, c.1, l.page);
-                k.under = bx(b.x - r.x, b.y - r.y, b.w, b.h);
-                k.name = format!("{name}: {}{}", c.0, if c.1 { t("، مختار", ", chosen") } else { "" });
-                x += w;
+        // The two keys
+        for (id, second, name, under, key) in [
+            (KEY, false, t("مفتاح الإملاء", "Dictation key"), t("اضغط مطوّلًا وتحدّث", "Hold and speak"), a.trigger.get()),
+            (SECOND, true, t("مفتاح الترجمة", "Translation key"), t("اضغط مطوّلًا للكتابة بالإنجليزية", "Hold, speak Arabic, get English"), a.english.get()),
+        ] {
+            let choosing = a.choosing.get() && a.second.get() == second;
+            let word = if choosing { t("إلغاء", "Cancel") } else { t("تغيير", "Change") };
+            let (bw, cap) = (y.room(word), key.name());
+            let cw = if choosing { 0 } else { wide(&cap, TAG) + s(18.0) };
+            let cy = row(y, &mut top, name, if choosing { t("اضغط المفتاح الجديد الآن", "Press the new key now") } else { under }, bw + cw + s(10.0));
+            let r = y.at(y.w - pad - bw, cy, bw, s(40.0));
+            y.touch(id, if choosing { Kind::Full } else { Kind::Quiet }, word, r, false, l.page).name = format!("{name}: {cap}. {word}");
+            if !choosing {
+                y.cap(&cap, y.w - pad - bw - s(10.0) - cw, cy + s(7.0));
             }
-        };
-        let hears = kept::lang().map_or(t("تلقائي: بيعرف لوحده", "Automatic: it can tell"), Lang::name);
+        }
+        // What is heard, and somebody's own words
+        let hears = kept::lang().map_or(t("تحديد تلقائي للغة", "Detected automatically"), Lang::name);
         for (id, name, under, word) in [
-            (TONGUES, t("اللغات", "Languages"), hears, t("اختار", "Choose")),
-            (WORDS_, t("كلماتي", "My words"), t("أسامي ومصطلحات تتكتب زي ما إنت عايز", "Names and terms, written your way"), t("افتحها", "Open")),
+            (TONGUES, t("اللغات", "Languages"), hears, t("إدارة", "Manage")),
+            (WORDS_, t("كلمات مخصصة", "Custom words"), t("أسماء ومصطلحات تُكتب كما تحددها", "Names and terms, spelled your way"), t("تعديل", "Edit")),
         ] {
             let bw = y.room(word);
             let cy = row(y, &mut top, name, under, bw);
             let r = y.at(y.w - pad - bw, cy, bw, s(40.0));
             y.touch(id, Kind::Quiet, word, r, false, l.page).name = format!("{name}: {word}");
         }
-        few(y, &mut top, t("لغة البرنامج", "The program's language"), "", FACE, &[("العربية", y.ar), ("English", !y.ar)]);
+        // The program's own language
+        let (name, all) = (t("لغة الواجهة", "App language"), [(FACE, "العربية", y.ar), (FACE + 1, "English", !y.ar)]);
+        let whole = Lay::few_room(&all);
+        let cy = row(y, &mut top, name, "", whole);
+        y.few(y.w - pad - whole, cy, name, &all);
         for (id, name, under, on) in [
-            (STARTS, t("يفتح مع ويندوز", "Open with Windows"), t("بيستنى جنب الساعة من غير ما ياخد حاجة", "Waits beside the clock, taking almost nothing"), kept::starts()),
-            (LOOKS, t("يدوّر على التحديثات", "Look for updates"), t("مرة في الأسبوع، ومابينزّلش غير بإذنك", "Once a week; nothing is downloaded unasked"), kept::looks()),
+            (STARTS, t("التشغيل مع ويندوز", "Open with Windows"), t("يعمل في الخلفية بجوار الساعة", "Runs quietly beside the clock"), kept::starts()),
+            (LOOKS, t("البحث عن التحديثات", "Check for updates"), t("مرة أسبوعيًا، ولا يُنزَّل شيء دون موافقتك", "Once a week. Nothing downloads without your OK"), kept::looks()),
         ] {
             let cy = row(y, &mut top, name, under, s(60.0));
             let r = y.at(y.w - pad - s(52.0), cy + s(4.0), s(52.0), s(32.0));
-            y.touch(id, Kind::Switch, "", r, on, l.page).name = format!("{name}: {}", if on { t("شغال", "on") } else { t("مقفول", "off") });
+            y.touch(id, Kind::Switch, "", r, on, l.page).name = format!("{name}: {}", if on { t("مفعّل", "on") } else { t("متوقف", "off") });
         }
         // The version
         let news = a.news.borrow().clone();
+        let look = t("البحث الآن", "Check now");
         let (word, under) = match &news {
-            News::Found(v, size) => (t("حدّثه", "Update"), format!("{} {v} · {} {}", t("فيه نسخة", "Version"), size.div_ceil(1 << 20), t("ميجا", "MB"))),
-            News::Looking => ("", t("بشوف…", "Looking…").into()),
-            News::Bringing(p) if *p >= 1.0 => ("", t("بركّبها، وهفتح تاني لوحدي…", "Putting it in place; I will open again…").into()),
-            News::Bringing(p) => ("", format!("{} {}%", t("بنزّلها…", "Downloading…"), (p * 100.0) as u32)),
-            News::Note(n) => (t("شوف التحديثات", "Look now"), (*n).into()),
-            News::Quiet => (t("شوف التحديثات", "Look now"), String::new()),
+            News::Found(v, size) => (t("تحديث", "Update"), format!("{} {v} · {} {}", t("يتوفر الإصدار", "Version"), size.div_ceil(1 << 20), t("م.ب", "MB available"))),
+            News::Looking => ("", t("يجري البحث…", "Checking…").into()),
+            News::Bringing(p) if *p >= 1.0 => ("", t("يجري التثبيت، وسيُعاد تشغيل البرنامج تلقائيًا…", "Installing. The app will reopen by itself…").into()),
+            News::Bringing(p) => ("", format!("{} {}%", t("يجري التنزيل…", "Downloading…"), (p * 100.0) as u32)),
+            News::Note(n) => (look, (*n).into()),
+            News::Quiet => (look, String::new()),
         };
         let bw = if word.is_empty() { 0 } else { y.room(word) };
-        let cy = row(y, &mut top, &format!("{} {}", t("النسخة", "Version"), env!("CARGO_PKG_VERSION")), &under, bw);
+        let cy = row(y, &mut top, &format!("{} {}", t("الإصدار", "Version"), env!("CARGO_PKG_VERSION")), &under, bw);
         if bw > 0 {
             let r = y.at(y.w - pad - bw, cy, bw, s(40.0));
             y.touch(UPDATE, if matches!(news, News::Found(..)) { Kind::Full } else { Kind::Quiet }, word, r, false, l.page);
         }
         let note = self.note.borrow();
         if !note.is_empty() {
-            let b = y.at(pad, (top + s(4.0)).min(h - s(60.0)), inner, s(56.0));
+            let b = y.at(pad, (top + s(4.0)).min(h - s(56.0)), inner, s(56.0));
             y.draw.push(Draw::Text(note.clone(), ACTION, b, l.blue, Side::Start, true));
         }
     }
@@ -482,7 +572,7 @@ impl Face {
         let hears = kept::lang();
         let mut top = s(78.0);
         for (id, name, under, word) in [
-            (HEARS, t("بتتكلم", "You speak"), t("التلقائي بيعرف لوحده من صوتك", "Automatic tells from your voice"), hears.map_or(t("تلقائي", "Automatic"), Lang::name)),
+            (HEARS, t("لغة التحدّث", "Spoken language"), t("الوضع التلقائي يتعرّف على اللغة من الصوت", "Automatic detects the language as you speak"), hears.map_or(t("تلقائي", "Automatic"), Lang::name)),
         ] {
             y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
             let bw = y.room(word) + s(16.0);
@@ -499,12 +589,12 @@ impl Face {
         {
             y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
             let (here, coming) = (turn::here(&tongues::folder()), a.coming.get().filter(|c| c.0 == app::TURN));
-            let name = t("اتكلم عربي، واكتب إنجليزي", "Speak Arabic, write English");
-            let word = if here { t("امسحها", "Remove") } else { t("نزّلها", "Get it") };
+            let name = t("الترجمة إلى الإنجليزية", "Translate to English");
+            let word = if here { t("حذف", "Remove") } else { t("تنزيل", "Download") };
             let under = match coming {
-                Some((_, d)) => format!("{} {}%", t("بنزّلها…", "Downloading…"), (d * 100.0) as u32),
-                None if here => t("اضغط Ctrl + Alt وإنت بتتكلم", "Hold Ctrl + Alt while you speak").into(),
-                None => format!("{} {}", turn::size().div_ceil(1 << 20), t("ميجا، وبتشتغل بـ Ctrl + Alt", "MB, then hold Ctrl + Alt")),
+                Some((_, d)) => format!("{} {}%", t("يجري التنزيل…", "Downloading…"), (d * 100.0) as u32),
+                None if here => t("جاهزة للاستخدام دون إنترنت", "Ready. Works without internet").into(),
+                None => format!("{} {}", turn::size().div_ceil(1 << 20), t("م.ب، وتعمل دون إنترنت", "MB. Works without internet")),
             };
             let bw = if coming.is_some() { s(96.0) } else { y.room(word) };
             let w = inner - bw - s(12.0);
@@ -527,7 +617,7 @@ impl Face {
         let b = y.at(pad, top + s(12.0), inner, s(26.0));
         let note = self.note.borrow();
         if note.is_empty() {
-            y.text(t("لغات تانية: تنزل مرة، وتشتغل من غير نت", "More languages: brought once, then no internet"), LABEL, b);
+            y.text(t("لغات إضافية تعمل دون إنترنت بعد تنزيلها", "More languages. Work offline once downloaded"), LABEL, b);
         } else {
             y.draw.push(Draw::Text(note.clone(), LABEL, b, l.blue, Side::Start, false));
         }
@@ -538,16 +628,16 @@ impl Face {
             y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
             let names: Vec<&str> = tongues::all_of(p).map(Lang::name).collect();
             let (here, coming) = (tongues::here(p), a.coming.get().filter(|c| c.0 == p));
-            let word = if here { t("امسحها", "Remove") } else { t("نزّلها", "Get it") };
-            let size = format!("{} {}", PACKS[p].size.div_ceil(1 << 20), t("ميجا", "MB"));
+            let word = if here { t("حذف", "Remove") } else { t("تنزيل", "Download") };
+            let size = format!("{} {}", PACKS[p].size.div_ceil(1 << 20), t("م.ب", "MB"));
             let bw = if coming.is_some() { s(96.0) } else { y.room(word) };
             let w = inner - bw - s(12.0);
             let whole = names.join(t("، ", ", "));
             let b = y.at(pad, top + s(5.0), w, s(26.0));
             y.text(&whole, ITEM, b);
             let state = match coming {
-                Some((_, d)) => format!("{} {}%", t("بنزّلها…", "Downloading…"), (d * 100.0) as u32),
-                None if here => t("موجودة على جهازك", "On this computer").into(),
+                Some((_, d)) => format!("{} {}%", t("يجري التنزيل…", "Downloading…"), (d * 100.0) as u32),
+                None if here => t("تم التنزيل", "Downloaded").into(),
                 None => size,
             };
             let b = y.at(pad, top + s(29.0), w, s(24.0));
@@ -565,7 +655,7 @@ impl Face {
         }
         let foot = h - s(24.0) - s(40.0);
         let mut x = pad;
-        for (id, word, on) in [(BEFORE, t("اللي قبله", "Before"), part > 0), (AFTER, t("اللي بعده", "More"), part + 1 < parts)] {
+        for (id, word, on) in [(BEFORE, t("السابق", "Previous"), part > 0), (AFTER, t("التالي", "Next"), part + 1 < parts)] {
             if on {
                 let bw = y.room(word);
                 let r = y.at(x, foot, bw, s(40.0));
@@ -580,16 +670,31 @@ impl Face {
 
     fn mine(&self, y: &mut Lay, h: i32) {
         let (pad, l) = (s(32.0), y.l);
-        self.head(y, t("كلماتي", "My words"));
+        self.head(y, t("كلمات مخصصة", "Custom words"));
         let inner = y.w - 2 * pad;
         let b = y.at(pad, s(62.0), inner, NOTE.room() * 2);
-        y.lines(t("كل كلمة في سطر، زي أسامي الناس والمواد.\nعايزها بالإنجليزي؟ اكتب: فارماكولوجي = Pharmacology", "One on each line: names, subjects, products.\nHeard one way and written another: heard = written"), NOTE, b);
+        y.lines(t("اكتب كل اسم أو مصطلح في سطر مستقل.\nلكتابته بصيغة أخرى: فارماكولوجي = Pharmacology", "Put each name or term on its own line.\nTo write it differently: heard = written"), NOTE, b);
         y.draw.push(Draw::Round(paper_box(y.w, h), 22.0 * scale(), l.card));
         let foot = h - s(24.0) - s(40.0);
-        let word = if self.copied.get() == Some(9) { t("اتحفظت", "Saved") } else { t("احفظ", "Save") };
+        let word = if self.copied.get() == Some(9) { t("تم الحفظ", "Saved") } else { t("حفظ", "Save") };
         let bw = y.room(word);
         let r = y.at(pad, foot, bw, s(40.0));
         y.touch(KEEP, Kind::Full, word, r, false, l.page);
+    }
+
+    /// The words of the page as somebody mends them, letter by letter.
+    fn take(&self) {
+        if !self.filling.get() && self.page.get() == Some(Page::Paper) && self.edit.get() != 0 {
+            let mut p = app().paper.borrow_mut();
+            if !p.busy && p.turning.is_none() {
+                p.mended(self.words());
+            }
+        }
+    }
+
+    /// English was chosen before its files were here.
+    pub fn waits(&self) -> bool {
+        self.wait.replace(false)
     }
 
     /// Somebody's words are kept as soon as the page is left, too.
@@ -625,25 +730,25 @@ impl Face {
         let n = s(190.0);
         y.draw.push(Draw::Orb((y.w - n) / 2, s(4.0), n));
         y.draw.push(Draw::Name(y.w / 2, s(178.0), s(26.0)));
-        let words = t("اضغط زرار واتكلم، والكلام يتكتب مكانك.\nعربي وإنجليزي، وكله على جهازك.", "Hold a key and speak; the words are written.\nArabic and English, on your own computer.");
+        let words = t("اضغط مفتاحًا وتحدّث ليُكتب كلامك في أي برنامج.\nبالعربية والإنجليزية، ودون إنترنت.", "Hold a key and speak to type in any app.\nArabic and English, without internet.");
         y.middle(words, NOTE, bx(pad, s(220.0), inner, NOTE.room() * 2 + s(6.0)));
         let foot = h - s(28.0) - s(46.0);
         if let Some(p) = a.putting.get() {
-            y.middle(t("بثبّته…", "Installing…"), ACTION, bx(pad, foot - s(26.0), inner, ACTION.room()));
+            y.middle(t("يجري التثبيت…", "Installing…"), ACTION, bx(pad, foot - s(26.0), inner, ACTION.room()));
             let bar = bx(pad, foot + s(14.0), inner, s(6.0));
             y.draw.push(Draw::Round(bar, 9.0, l.line));
             let b = y.at(pad, bar.y, ((inner as f32 * p) as i32).max(s(6.0)), bar.h);
             y.draw.push(Draw::Round(b, 9.0, l.blue));
             return;
         }
-        let name = t("يفتح مع ويندوز", "Open with Windows");
+        let name = t("التشغيل مع ويندوز", "Open with Windows");
         let top = s(298.0);
         let b = y.at(pad, top, inner - s(64.0), s(32.0));
         y.text(name, ITEM, b);
         let on = a.starts.get();
         let r = y.at(y.w - pad - s(52.0), top, s(52.0), s(32.0));
-        y.touch(INSTALL, Kind::Full, t("ثبّته", "Install"), bx(pad, foot, inner, s(46.0)), false, l.page);
-        y.touch(STARTS, Kind::Switch, "", r, on, l.page).name = format!("{name}: {}", if on { t("شغال", "on") } else { t("مقفول", "off") });
+        y.touch(INSTALL, Kind::Full, t("تثبيت", "Install"), bx(pad, foot, inner, s(46.0)), false, l.page);
+        y.touch(STARTS, Kind::Switch, "", r, on, l.page).name = format!("{name}: {}", if on { t("مفعّل", "on") } else { t("متوقف", "off") });
         let note = self.note.borrow();
         if !note.is_empty() {
             y.draw.push(Draw::Text(note.clone(), ACTION, bx(pad, foot - s(40.0), inner, s(36.0)), l.blue, Side::Middle, true));
@@ -714,7 +819,7 @@ impl Face {
             let old = self.edit.get() as HWND;
             let page = self.page.get();
             let (paper, mine) = (page == Some(Page::Paper), page == Some(Page::Words));
-            let kind = (paper, if paper { app().paper.borrow().lang.it().rtl } else { arabic() });
+            let kind = (paper, if paper { app().paper.borrow().rtl() } else { arabic() });
             if !old.is_null() && (!(paper || mine) || self.edit_lang.get() != Some(kind)) {
                 self.edit.set(0);
                 DestroyWindow(old);
@@ -746,17 +851,21 @@ impl Face {
                 return;
             }
             let p = app().paper.borrow();
-            SendMessageW(e, EM_SETREADONLY, p.busy as usize, 0);
+            let (still, text) = (!p.busy && p.turning.is_none(), p.shown());
+            SendMessageW(e, EM_SETREADONLY, !still as usize, 0);
             let has = self.words();
-            if p.text != has && (p.busy || has.is_empty() || p.text.starts_with(&has) || p.text.is_empty()) {
-                if !has.is_empty() && p.text.starts_with(&has) {
+            // What somebody mends by hand is taken at once by `take`, so a difference is something new to show.
+            if text != has {
+                self.filling.set(true);
+                if !has.is_empty() && text.starts_with(&has) {
                     // Only what is new is added, so the place somebody reads does not jump.
                     let n = has.encode_utf16().count();
                     SendMessageW(e, EM_SETSEL, n, n as isize);
-                    SendMessageW(e, EM_REPLACESEL, 0, win::w(&p.text[has.len()..]).as_ptr() as LPARAM);
+                    SendMessageW(e, EM_REPLACESEL, 0, win::w(&text[has.len()..]).as_ptr() as LPARAM);
                 } else {
-                    SetWindowTextW(e, win::w(&p.text).as_ptr());
+                    SetWindowTextW(e, win::w(text).as_ptr());
                 }
+                self.filling.set(false);
             }
             let lines = SendMessageW(e, EM_GETLINECOUNT, 0, 0) as i32;
             ShowScrollBar(e, SB_VERT, (lines * measure("م", WORDS, 0).h > h) as i32);
@@ -824,6 +933,15 @@ impl Face {
                 p.round(whole, r, shade(l.ink));
                 p.text(&c.text, ACTION, whole, l.on_ink, Side::Middle, false);
             }
+            Kind::Record => {
+                p.round(whole, r, shade(l.ink));
+                let (d, room) = (s(10.0), s(20.0));
+                let ar = arabic();
+                let tw = wide(&c.text, ACTION);
+                let from = (w - tw - room) / 2;
+                p.round(bx(if ar { w - from - d } else { from }, (h - d) / 2, d, d), 99.0, if l.dark { 0x0066CC } else { 0x2997FF });
+                p.text(&c.text, ACTION, bx(if ar { from } else { from + room }, 0, tw, h), l.on_ink, Side::Middle, false);
+            }
             Kind::Quiet => {
                 if hot || press {
                     p.round(whole, r, shade(l.card));
@@ -888,7 +1006,7 @@ impl Face {
                 if hot || press || focus {
                     p.round(whole, 12.0 * k, shade(if l.dark { l.card } else { 0xEBEBEF }));
                 }
-                let end = if hot && !c.on { t("انسخ", "Copy") } else { &c.end };
+                let end = if hot && !c.on { t("نسخ", "Copy") } else { &c.end };
                 let (pad, ew) = (s(10.0), wide(end, TAG) + s(4.0));
                 let ar = arabic();
                 let words = bx(if ar { pad + ew + s(12.0) } else { pad }, 0, w - 2 * pad - ew - s(12.0), h);
@@ -910,13 +1028,15 @@ impl Face {
             BACK | 2 => match self.page.get() {
                 Some(Page::Settings) => {
                     if a.choosing.get() {
-                        a.choose(false);
+                        a.choose(false, false);
                     }
                     self.go(Page::Home);
                 }
                 Some(Page::Tongues | Page::Words) => self.go(Page::Settings),
                 Some(Page::Paper) => {
-                    if a.paper.borrow().busy {
+                    if a.recording() {
+                        a.enough();
+                    } else if a.paper.borrow().busy {
                         a.stop_paper();
                     }
                     self.go(Page::Home);
@@ -925,15 +1045,28 @@ impl Face {
             },
             STOP => a.stop_paper(),
             COPY => {
-                if win::copy(self.hwnd(), &self.words()) {
+                if win::copy(self.hwnd(), &self.words().replace(app::MARK, "")) {
                     self.mark(9);
                 }
             }
             SAVE => self.save(),
-            KEY => {
-                a.choose(!a.choosing.get());
+            KEY | SECOND => {
+                let same = a.second.get() == (id == SECOND);
+                a.choose(!(a.choosing.get() && same), id == SECOND);
                 self.say("");
             }
+            RECORD | MORE => return a.record(id == MORE),
+            DONE => return a.enough(),
+            AS_SAID => a.wants.set(false),
+            IN_ENGLISH | GET => {
+                if turn::here(&tongues::folder()) {
+                    a.wants.set(true);
+                } else {
+                    self.wait.set(id == IN_ENGLISH);
+                    a.bring(app::TURN);
+                }
+            }
+            ORIGINAL | TURNED => a.turn(id == TURNED),
             TONGUES => self.go(Page::Tongues),
             WORDS_ => self.go(Page::Words),
             HEARS => {
@@ -1016,7 +1149,7 @@ impl Face {
     }
 
     fn ask_files(&self) -> Vec<PathBuf> {
-        let kinds = format!("{}\0*.mp3;*.m4a;*.wav;*.ogg;*.oga;*.opus;*.aac;*.flac;*.wma;*.amr;*.mp4;*.mkv;*.mov;*.webm;*.avi;*.3gp\0{}\0*.*\0\0", t("صوت وفيديو", "Sound and video"), t("كل الملفات", "All files"));
+        let kinds = format!("{}\0*.mp3;*.m4a;*.wav;*.ogg;*.oga;*.opus;*.aac;*.flac;*.wma;*.amr;*.mp4;*.mkv;*.mov;*.webm;*.avi;*.3gp\0{}\0*.*\0\0", t("ملفات الصوت والفيديو", "Audio and video"), t("كل الملفات", "All files"));
         let kinds: Vec<u16> = kinds.encode_utf16().collect();
         let mut b = vec![0u16; 32768];
         let got = unsafe {
@@ -1045,8 +1178,8 @@ impl Face {
         let name = PathBuf::from(&app().paper.borrow().name).with_extension("txt");
         let mut b = win::w(&name.to_string_lossy());
         b.resize(1024, 0);
-        let subtitled = !app().paper.borrow().lines.is_empty();
-        let kinds = format!("{}\0*.txt\0{}\0", t("نص", "Text"), if subtitled { format!("{}\0*.srt\0", t("ترجمة للفيديو (SRT)", "Subtitles (SRT)")) } else { String::new() });
+        let subtitled = { let p = app().paper.borrow(); !p.lines.is_empty() && !p.side };
+        let kinds = format!("{}\0*.txt\0{}\0", t("نص", "Text"), if subtitled { format!("{}\0*.srt\0", t("ملف ترجمة مرئية (SRT)", "Subtitles (SRT)")) } else { String::new() });
         let kinds: Vec<u16> = kinds.encode_utf16().collect();
         let ext = win::w("txt");
         let (got, mut srt) = unsafe {
@@ -1068,9 +1201,9 @@ impl Face {
                 to.set_extension("srt");
             }
             srt = to.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")) && subtitled;
-            let what = if srt { hear::subtitles(&app().paper.borrow().lines) } else { self.words() };
+            let what = if srt { hear::subtitles(&app().paper.borrow().lines) } else { self.words().replace(app::MARK, "") };
             let ok = std::fs::write(to, format!("\u{FEFF}{what}")).is_ok();
-            app().paper.borrow_mut().note = if ok { t("اتحفظ", "Saved") } else { t("ماعرفتش أحفظه هنا. جرّب مكان تاني", "It could not be saved there. Try another place") }.into();
+            app().paper.borrow_mut().note = if ok { t("تم الحفظ.", "Saved.") } else { t("تعذّر الحفظ في هذا المجلد. اختر مجلدًا آخر.", "Could not save there. Choose another folder.") }.into();
         }
     }
 
@@ -1160,9 +1293,10 @@ unsafe extern "system" fn face_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             }
             WM_GETMINMAXINFO => {
                 let i = &mut *(l as *mut MINMAXINFO);
-                (i.ptMinTrackSize.x, i.ptMinTrackSize.y) = (s(520.0), s(640.0));
+                (i.ptMinTrackSize.x, i.ptMinTrackSize.y) = (s(520.0), s(700.0));
             }
             WM_COMMAND if w >> 16 == 0 => f.pressed(w as u16),
+            WM_COMMAND if w >> 16 == EN_CHANGE as usize && w & 0xFFFF == EDIT => f.take(),
             WM_DRAWITEM => {
                 f.touchable(&*(l as *const DRAWITEMSTRUCT));
                 return 1;
@@ -1212,7 +1346,7 @@ unsafe extern "system" fn face_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     return 0;
                 }
                 if app().choosing.get() {
-                    app().choose(false);
+                    app().choose(false, false);
                 }
                 f.keep();
                 // Closed, it waits beside the clock, and what it was drawn with is let go.

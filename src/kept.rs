@@ -33,6 +33,16 @@ pub fn set_trigger(t: Trigger) {
     win::write(KEY, "Key", &t.write());
 }
 
+/// The key that writes Arabic in English: the right Ctrl, which few people use for anything.
+pub fn english() -> Trigger {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_RCONTROL, VK_RMENU};
+    win::read(KEY, "English").and_then(|s| Trigger::read(&s)).unwrap_or(Trigger::Alone(if trigger() == Trigger::Alone(VK_RCONTROL) { VK_RMENU } else { VK_RCONTROL }))
+}
+
+pub fn set_english(t: Trigger) {
+    win::write(KEY, "English", &t.write());
+}
+
 /// Looking for a newer version once a week; asked nothing else of the network.
 pub fn looks() -> bool {
     win::read(KEY, "Looks").as_deref() != Some("no")

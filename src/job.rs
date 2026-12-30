@@ -14,8 +14,11 @@ pub enum Ask {
     /// With `true`, Arabic is written in English.
     Clip(Vec<i16>, Option<Lang>, bool),
     /// Hands free: from here on the microphone's sound comes piece by piece, and each sentence goes out as it is finished.
-    Free(Option<Lang>),
+    /// `turn`: in English too. `patience`: after so many quiet seconds it ends by itself.
+    Free { lang: Option<Lang>, turn: bool, patience: usize },
     More(Vec<i16>),
+    /// Arabic that is already written, to be written in English.
+    Turn(String),
     /// Hands free is over; what was said last is still to be written.
     Enough,
     File(PathBuf, Option<Lang>),
@@ -31,8 +34,10 @@ pub type Written = (String, Vec<Line>, Lang, f64, Duration);
 pub enum Told {
     /// With `false`, an hour that was said is not in the translation.
     Clip(Result<(String, bool), String>),
-    /// One sentence of hands free.
-    Said(String),
+    /// One sentence of hands free, and the same in English when that was asked for.
+    Said(String, Option<String>),
+    /// How much of a text is in English, and the English so far; or that it cannot be done.
+    Turned(Result<(f32, String), String>),
     /// Hands free has ended: it was asked to, or nobody spoke for a while.
     Over,
     /// How much is done, 0 to 1, and the words so far.
@@ -72,17 +77,18 @@ fn run(models: &Path, asked: &Receiver<Ask>, tell: &dyn Fn(Told)) {
 fn said(e: &Engine, free: &mut Option<Free>, a: Ask, tell: &dyn Fn(Told)) {
     match a {
         Ask::Wake(turn) => {
-            let _ = e.load(ARABIC);
-            if turn {
-                e.turner();
-            }
+            e.wake(turn);
         }
         Ask::Clip(pcm, l, turn) => tell(Told::Clip(e.clip(&floats(&pcm), l).and_then(|(s, l)| match (turn && l == ARABIC && !s.trim().is_empty()).then(|| e.turner()).flatten() {
             Some(t) => Ok(t.turn(&s)),
             None if turn && l == ARABIC && !s.trim().is_empty() => Err("no translation".into()),
             None => Ok((s, true)),
         }))),
-        Ask::Free(l) => *free = Some(Free { lang: l, pcm: Vec::new(), looked: 0, still: 0 }),
+        Ask::Free { lang, turn, patience } => *free = Some(Free { lang, turn, patience: patience * SECOND, pcm: Vec::new(), looked: 0, still: 0 }),
+        Ask::Turn(s) => match e.turner() {
+            Some(t) => tell(Told::Turned(Ok((1.0, t.turn_by_part(&s, &|d, s| tell(Told::Turned(Ok((d, s.into()))))))))),
+            None => tell(Told::Turned(Err("no translation".into()))),
+        },
         Ask::More(pcm) => {
             if let Some(f) = free {
                 f.pcm.extend(floats(&pcm));
@@ -109,6 +115,8 @@ fn floats(pcm: &[i16]) -> Vec<f32> {
 /// Hands free: the sound since the last sentence that was written.
 struct Free {
     lang: Option<Lang>,
+    turn: bool,
+    patience: usize,
     pcm: Vec<f32>,
     /// How much of it there was when it was last looked at.
     looked: usize,
@@ -119,8 +127,6 @@ struct Free {
 const SECOND: usize = 16_000;
 /// So long a silence ends a sentence: the breath inside one is shorter.
 const REST: usize = SECOND * 11 / 10;
-/// Nobody speaks: it closes by itself.
-const ENOUGH: usize = SECOND * 8;
 /// Longer than this without a rest, it is written up to the last breath.
 const LONGEST: usize = SECOND * 25;
 
@@ -155,16 +161,17 @@ impl Free {
                 }
             }
         }
-        self.still < ENOUGH
+        self.still < self.patience
     }
 
     fn write(&mut self, e: &Engine, tell: &dyn Fn(Told)) {
         let pcm = std::mem::take(&mut self.pcm);
         self.looked = 0;
         if pcm.len() > SECOND * 3 / 10 && !e.speech(&pcm).is_empty() {
-            if let Ok((s, _)) = e.clip(&pcm, self.lang) {
+            if let Ok((s, l)) = e.clip(&pcm, self.lang) {
                 if !s.trim().is_empty() {
-                    tell(Told::Said(s.trim().into()));
+                    let english = (self.turn && l == ARABIC).then(|| e.turner().map(|t| t.turn(s.trim()).0)).flatten();
+                    tell(Told::Said(s.trim().into(), english));
                 }
             }
         }

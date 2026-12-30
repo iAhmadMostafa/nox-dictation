@@ -69,6 +69,27 @@ impl Turner {
         Some(Turner(t))
     }
 
+    /// A long text, a line at a time, telling how far it is.
+    pub fn turn_by_part(&self, arabic: &str, tell: &dyn Fn(f32, &str)) -> String {
+        let (mut out, mut done, all) = (String::new(), 0, arabic.len().max(1));
+        // Lines, and in a long line its sentences.
+        for s in arabic.split_inclusive(['.', '؟', '?', '!', '\n']) {
+            let end = s.trim_end_matches(['\r', '\n']);
+            if end.chars().any(char::is_alphanumeric) {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                out += &self.turn(end.trim()).0;
+            }
+            if s.ends_with('\n') {
+                out += "\r\n";
+            }
+            done += s.len();
+            tell(done as f32 / all as f32 * 0.99, &out);
+        }
+        out.trim_end().into()
+    }
+
     /// In English; and whether every hour that was said is still there.
     pub fn turn(&self, arabic: &str) -> (String, bool) {
         let said = plain::plain(arabic);

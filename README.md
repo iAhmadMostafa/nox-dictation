@@ -11,12 +11,13 @@ On your own Windows computer. No account, no internet, nothing sent anywhere.</p
 
 - **Writes what you say, anywhere.** Hold the left Alt in any program, speak, and let go. The sentence is pasted at your cursor, and copied too.
 - **Understands Egyptian Arabic and English.** It tells which one you are speaking, and writes the English terms people say in the middle of Arabic.
-- **Speak Arabic, write English.** Hold Ctrl + Alt instead, and the sentence is written in English. It is brought once (45 MB, Settings, Languages) and then works with no internet. It gets simple sentences right and stumbles on slang, so read it before you send it.
+- **Speak Arabic, write English.** Hold the right Ctrl instead, and the sentence is written in English. It is brought once (45 MB, one button on the first page) and then works with no internet. It gets simple sentences right and stumbles on slang, so read it before you send it.
+- **Notes in its own window.** Press Record, speak, and the sentences appear as you finish them. Mend them, read them in English, copy them, save them, or keep recording.
 - **Hands free.** Tap the key twice and speak: each sentence is written when you finish it, in its own language. One tap ends it, or eight quiet seconds.
 - **Your own words.** List names and terms, and it writes them your way: `فارماكولوجي = Pharmacology`.
 - **Writes recordings.** Drop a voice note, a lecture or a video on its window: mp3, m4a, wav, ogg, opus, flac, wma, mp4, webm and more. Save the words as text, or as subtitles (SRT) with their times.
 - **More languages.** French, German, Spanish, Turkish, Persian, Hindi and some sixty more, 30 to 40 MB for each file.
-- **Your key.** Choose another one in the settings: right Ctrl, F8, Ctrl + Space, whatever suits you.
+- **Your key.** Choose another one in the settings: F8, Ctrl + Space, whatever suits you; the translation key too.
 - **Arabic and English face, light and dark.**
 
 <p align="center"><img src="docs/pages.png" width="860" alt="The window in Arabic and in English"></p>

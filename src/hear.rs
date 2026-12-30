@@ -64,6 +64,21 @@ impl Engine {
         }
     }
 
+    /// Everything that will be wanted, side by side: read one after another from a slow disk, the first words waited.
+    pub fn wake(&self, turn: bool) {
+        std::thread::scope(|s| {
+            let t = (turn && self.turner.get().is_none()).then(|| {
+                let dir = self.dir.clone();
+                s.spawn(move || turn::here(&dir).then(|| Turner::load(&dir, threads())).flatten())
+            });
+            let _ = self.load(ARABIC);
+            self.which();
+            if let Some(t) = t {
+                let _ = self.turner.set(t.join().ok().flatten());
+            }
+        });
+    }
+
     /// What turns Arabic into English; nothing when it was never brought.
     pub fn turner(&self) -> Option<&Turner> {
         self.turner.get_or_init(|| turn::here(&self.dir).then(|| Turner::load(&self.dir, threads())).flatten()).as_ref()

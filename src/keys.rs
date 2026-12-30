@@ -57,12 +57,12 @@ impl Trigger {
     pub fn name(self) -> String {
         match self {
             Trigger::Alone(k) => match k {
-                VK_LMENU => t("Alt الشمال", "Left Alt"),
-                VK_RMENU => t("Alt اليمين", "Right Alt"),
-                VK_LCONTROL => t("Ctrl الشمال", "Left Ctrl"),
-                VK_RCONTROL => t("Ctrl اليمين", "Right Ctrl"),
-                VK_LSHIFT => t("Shift الشمال", "Left Shift"),
-                _ => t("Shift اليمين", "Right Shift"),
+                VK_LMENU => t("Alt الأيسر", "Left Alt"),
+                VK_RMENU => t("Alt الأيمن", "Right Alt"),
+                VK_LCONTROL => t("Ctrl الأيسر", "Left Ctrl"),
+                VK_RCONTROL => t("Ctrl الأيمن", "Right Ctrl"),
+                VK_LSHIFT => t("Shift الأيسر", "Left Shift"),
+                _ => t("Shift الأيمن", "Right Shift"),
             }
             .into(),
             Trigger::With(m, k) => {

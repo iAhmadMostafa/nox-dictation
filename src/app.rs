@@ -32,6 +32,9 @@ const WATCH: usize = 2;
 const TAIL: usize = 3;
 const PASTE: usize = 4;
 const WEEK: usize = 5;
+const NOTE: usize = 6;
+/// Reads from the left up to here. Taken out of what is copied or saved.
+pub const MARK: char = '\u{200E}';
 /// The translation, where packs of languages are counted.
 pub const TURN: usize = usize::MAX;
 
@@ -68,7 +71,48 @@ pub struct Paper {
     pub lang: Lang,
     /// With their times, for subtitles; of one recording only.
     pub lines: Vec<Line>,
+    /// Said into the window, not read from a file: it can be gone on with.
+    pub voice: bool,
+    /// The same in English; what it was made from; whether it is what is shown; and how far it is while it is being made.
+    pub other: String,
+    from: String,
+    pub side: bool,
+    pub turning: Option<f32>,
     began: Instant,
+}
+
+impl Paper {
+    /// What is on the page now.
+    pub fn shown(&self) -> &str {
+        if self.side { &self.other } else { &self.text }
+    }
+
+    /// Somebody mended the words by hand.
+    pub fn mended(&mut self, s: String) {
+        if self.side {
+            self.other = s;
+        } else {
+            self.text = s;
+        }
+    }
+
+    pub fn rtl(&self) -> bool {
+        !self.side && if self.voice { if self.text.is_empty() { crate::words::arabic() } else { self.arabic() } } else { self.lang.it().rtl }
+    }
+
+    /// Is there Arabic in it, that could be had in English?
+    pub fn arabic(&self) -> bool {
+        self.text.chars().any(|c| ('\u{0621}'..='\u{064A}').contains(&c))
+    }
+
+    fn clear(&mut self, voice: bool) {
+        self.before.clear();
+        self.text.clear();
+        self.other.clear();
+        self.from.clear();
+        self.lines.clear();
+        (self.side, self.turning, self.voice) = (false, None, voice);
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -90,6 +134,10 @@ pub struct App {
     mic: RefCell<Option<Mic>>,
     shield: RefCell<Option<Shield>>,
     pub trigger: Cell<Trigger>,
+    /// The key that writes Arabic in English.
+    pub english: Cell<Trigger>,
+    /// Which of the two is being chosen: `true`, the second.
+    pub second: Cell<bool>,
     /// Another key is being chosen: what is pressed now is the choice.
     pub choosing: Cell<bool>,
     alone: Cell<u16>,
@@ -103,11 +151,14 @@ pub struct App {
     ending: Cell<bool>,
     /// Hands free: it hears with no key held. And when the key was last let go at once, to know two touches from one.
     free: Cell<bool>,
-    /// Ctrl and Alt together: what is said is wanted in English. `after`: one of the two is still down from the last time.
+    /// And what it hears goes on the page of the window, not to another program.
+    noting: Cell<bool>,
+    /// The window's own choice: what is said into it is wanted in English.
+    pub wants: Cell<bool>,
+    /// The other key is held: what is said is wanted in English.
     turning: Cell<bool>,
     wanted: Cell<bool>,
     unsure: Cell<bool>,
-    after: Cell<bool>,
     /// The window that was in front when somebody began to speak: the words go there or nowhere.
     target: Cell<usize>,
     tapped: Cell<Option<Instant>>,
@@ -180,6 +231,8 @@ pub fn run(s: Start) {
         mic: RefCell::new(None),
         shield: RefCell::new(None),
         trigger: Cell::new(kept::trigger()),
+        english: Cell::new(kept::english()),
+        second: Cell::new(false),
         choosing: Cell::new(false),
         alone: Cell::new(0),
         with: Cell::new(0),
@@ -189,16 +242,17 @@ pub fn run(s: Start) {
         shown: Cell::new(false),
         ending: Cell::new(false),
         free: Cell::new(false),
+        noting: Cell::new(false),
+        wants: Cell::new(false),
         turning: Cell::new(false),
         wanted: Cell::new(false),
         unsure: Cell::new(false),
-        after: Cell::new(false),
         target: Cell::new(0),
         tapped: Cell::new(None),
         since: Cell::new(Instant::now()),
         tries: Cell::new(0),
         said: RefCell::default(),
-        paper: RefCell::new(Paper { queue: VecDeque::new(), name: String::new(), before: String::new(), text: String::new(), done: 0.0, note: String::new(), busy: false, lang: ARABIC, lines: Vec::new(), began: Instant::now() }),
+        paper: RefCell::new(Paper { queue: VecDeque::new(), name: String::new(), before: String::new(), text: String::new(), done: 0.0, note: String::new(), busy: false, lang: ARABIC, lines: Vec::new(), voice: false, other: String::new(), from: String::new(), side: false, turning: None, began: Instant::now() }),
         news: RefCell::new(News::Quiet),
         tray: Cell::new(false),
         arrived: Cell::new(unsafe { RegisterWindowMessageW(win::w("TaskbarCreated").as_ptr()) }),
@@ -260,46 +314,58 @@ impl App {
 
     /// A key with others beside it is asked of Windows, which then keeps it from the program in front. False: somebody has it.
     fn ask_key(&self, on: bool) -> bool {
-        unsafe {
-            UnregisterHotKey(self.core, 1);
-            match self.trigger.get() {
-                Trigger::With(m, k) if on => RegisterHotKey(self.core, 1, m | MOD_NOREPEAT, k as u32) != 0,
-                _ => true,
+        let mut had = true;
+        for (id, t) in [(1, self.trigger.get()), (2, self.english.get())] {
+            unsafe {
+                UnregisterHotKey(self.core, id);
+                if let (Trigger::With(m, k), true) = (t, on) {
+                    had &= RegisterHotKey(self.core, id, m | MOD_NOREPEAT, k as u32) != 0;
+                }
             }
         }
+        had
     }
 
-    pub fn choose(&self, on: bool) {
+    pub fn choose(&self, on: bool, second: bool) {
         self.choosing.set(on);
+        self.second.set(second);
         self.alone.set(0);
         self.with.set(keys::beside(0) & !MOD_WIN);
         self.ask_key(!on);
     }
 
     fn chosen(&self, t: Trigger) {
-        let was = self.trigger.replace(t);
+        let second = self.second.get();
+        let (this, other) = if second { (&self.english, &self.trigger) } else { (&self.trigger, &self.english) };
+        let was = this.replace(t);
         self.choosing.set(false);
-        if t.allowed() && self.ask_key(true) {
-            kept::set_trigger(t);
+        if t.allowed() && t != other.get() && self.ask_key(true) {
+            if second { kept::set_english(t) } else { kept::set_trigger(t) }
             self.face.say("");
         } else {
-            self.trigger.set(was);
+            let taken = t == other.get();
+            this.set(was);
             self.ask_key(true);
-            self.face.say(if t.allowed() { crate::words::t("الزرار ده واخده برنامج تاني. جرّب غيره.", "Another program has that key. Try a different one.") } else { crate::words::t("الزرار ده بتكتب بيه. زوّد معاه Ctrl أو Alt.", "You write with that key. Add Ctrl or Alt to it.") });
+            self.face.say(if taken {
+                crate::words::t("هذا المفتاح مخصص للوظيفة الأخرى. اختر مفتاحًا آخر.", "That key already does the other job. Choose a different key.")
+            } else if t.allowed() {
+                crate::words::t("هذا المفتاح مستخدم في برنامج آخر. اختر مفتاحًا آخر.", "Another program is using that key. Choose a different key.")
+            } else {
+                crate::words::t("هذا المفتاح يُستخدم في الكتابة. أضف إليه Ctrl أو Alt.", "That key is used for typing. Add Ctrl or Alt to it.")
+            });
         }
         self.face.refresh();
     }
 
     fn raw(&self, r: Raw) {
-        let own = self.trigger.get();
         match r {
-            Raw::Mouse if self.held.get() && !self.free.get() && (self.turning.get() || matches!(own, Trigger::Alone(_))) => self.spoil(),
+            Raw::Mouse if self.held.get() && !self.free.get() && matches!(self.current(), Trigger::Alone(_)) => self.spoil(),
             Raw::Mouse => {}
             Raw::Key(vk, down) if self.choosing.get() => {
                 let modifier = (VK_LSHIFT..=VK_RMENU).contains(&vk);
                 if vk == VK_ESCAPE {
                     if down {
-                        self.choose(false);
+                        self.choose(false, false);
                         self.face.refresh();
                     }
                 } else if modifier {
@@ -319,10 +385,17 @@ impl App {
                     self.chosen(Trigger::With(self.with.get(), vk));
                 }
             }
-            Raw::Key(vk, down) if self.both(vk, down) => {}
-            // Ctrl + Alt + something is a shortcut of its own.
-            Raw::Key(_, true) if self.turning.get() => self.spoil(),
-            Raw::Key(vk, down) => match own {
+            Raw::Key(vk, down) => match {
+                // Which of the two keys begins; while one is held, it stays that one.
+                if down && !self.held.get() && !self.ending.get() {
+                    if self.english.get() == Trigger::Alone(vk) {
+                        self.turning.set(true);
+                    } else if self.trigger.get() == Trigger::Alone(vk) {
+                        self.turning.set(false);
+                    }
+                }
+                self.current()
+            } {
                 Trigger::Alone(k) if vk == k => {
                     if !down {
                         self.up();
@@ -351,7 +424,7 @@ impl App {
             // One touch ends it; the touch itself is for nothing else.
             self.held.set(true);
             self.spoilt.set(true);
-            if matches!(self.trigger.get(), Trigger::Alone(VK_LMENU | VK_RMENU)) {
+            if matches!(self.current(), Trigger::Alone(VK_LMENU | VK_RMENU)) {
                 win::quiet_alt();
             }
             self.free_over();
@@ -359,7 +432,7 @@ impl App {
         }
         self.held.set(true);
         self.spoilt.set(spoilt);
-        if self.turning.get() || matches!(self.trigger.get(), Trigger::Alone(_)) {
+        if matches!(self.current(), Trigger::Alone(_)) {
             keys::listen(self.core, true, true);
         }
         if !spoilt && self.mic.borrow().is_none() {
@@ -386,7 +459,7 @@ impl App {
         let twice = self.tapped.take().is_some_and(|t| t.elapsed() < Duration::from_millis(600));
         if !spoilt && !self.turning.get() && !self.ending.get() && self.since.get().elapsed() < Duration::from_millis(340) {
             if twice {
-                self.free();
+                self.begin_free(false);
             } else {
                 self.tapped.set(Some(Instant::now()));
             }
@@ -394,15 +467,128 @@ impl App {
     }
 
     /// Hears until the key is touched again, or until nobody has spoken for a while; each sentence is written as it ends.
-    fn free(&self) {
+    fn begin_free(&self, note: bool) {
+        let turn = note && self.paper.borrow().side;
+        self.noting.set(note);
         self.target.set(win::front());
-        let _ = self.engine.send(Ask::Wake(false));
-        let _ = self.engine.send(Ask::Free(kept::lang()));
+        let _ = self.engine.send(Ask::Wake(turn));
+        // Somebody thinking over a note is quiet for longer.
+        let _ = self.engine.send(Ask::Free { lang: kept::lang(), turn, patience: if note { 60 } else { 8 } });
         let to = self.engine.clone();
         *self.mic.borrow_mut() = Some(Mic::open(self.test.clone(), Some(Box::new(move |p| drop(to.send(Ask::More(p)))))));
         self.free.set(true);
         self.since.set(Instant::now());
         self.timer(HOLD, 30);
+    }
+
+    /// Records into the window. `more`: goes on with what is on the page.
+    pub fn record(&self, more: bool) {
+        if self.free.get() || self.mic.borrow().is_some() || self.paper.borrow().busy {
+            return self.face.paper();
+        }
+        {
+            let mut p = self.paper.borrow_mut();
+            if !more {
+                p.clear(true);
+                p.name = t("ملاحظة صوتية", "Voice note").into();
+                p.side = self.wants.get() && turn::here(&tongues::folder());
+            }
+            p.busy = true;
+            p.turning = None;
+            p.began = Instant::now();
+            p.note = t("يجري تشغيل الميكروفون…", "Starting the microphone…").into();
+        }
+        self.begin_free(true);
+        self.timer(NOTE, 500);
+        self.face.paper();
+    }
+
+    pub fn recording(&self) -> bool {
+        self.noting.get()
+    }
+
+    /// Enough was said into the window.
+    pub fn enough(&self) {
+        self.free_over();
+        if self.noting.get() {
+            self.paper.borrow_mut().note = t("يجري كتابة آخر جملة…", "Writing the last sentence…").into();
+            self.face.refresh();
+        }
+    }
+
+    fn note_over(&self) {
+        self.stop(NOTE);
+        if !self.noting.replace(false) {
+            return;
+        }
+        let words = {
+            let mut p = self.paper.borrow_mut();
+            p.busy = false;
+            // English beside every sentence was made as they came.
+            if p.other.is_empty() {
+                p.side = false;
+            } else if p.side {
+                p.from = p.text.clone();
+            }
+            p.note = if p.text.is_empty() { t("لم يُسمع أي كلام. أعد التسجيل وتحدّث بالقرب من الميكروفون.", "No speech was heard. Record again, closer to the microphone.") } else { t("اكتمل التسجيل. يمكن تعديل النص قبل نسخه.", "Done. You can edit the text before you copy it.") }.into();
+            p.shown().replace(MARK, "")
+        };
+        if !words.is_empty() {
+            self.remember(words);
+        }
+        self.face.refresh();
+    }
+
+    fn remember(&self, s: String) {
+        let time = unsafe {
+            let mut n = std::mem::zeroed();
+            GetLocalTime(&mut n);
+            format!("{}:{:02}", n.wHour, n.wMinute)
+        };
+        let mut said = self.said.borrow_mut();
+        said.push_front((s, time));
+        said.truncate(5);
+    }
+
+    /// The page in English, or as it was.
+    pub fn turn(&self, english: bool) {
+        let mut p = self.paper.borrow_mut();
+        if p.busy || p.turning.is_some() {
+            return;
+        }
+        if !english {
+            p.side = false;
+        } else if !p.other.is_empty() && p.from == p.text {
+            p.side = true;
+        } else if !turn::here(&tongues::folder()) {
+            drop(p);
+            return self.bring(TURN);
+        } else {
+            (p.side, p.turning, p.from) = (true, Some(0.0), p.text.clone());
+            p.other.clear();
+            p.note = t("يجري الترجمة…", "Translating…").into();
+            let _ = self.engine.send(Ask::Turn(p.text.replace(MARK, "")));
+        }
+    }
+
+    fn turned(&self, r: Result<(f32, String), String>) {
+        let mut p = self.paper.borrow_mut();
+        if p.turning.is_none() {
+            return;
+        }
+        match r {
+            Ok((d, s)) => {
+                p.other = s;
+                p.turning = (d < 1.0).then_some(d);
+                p.note = if d < 1.0 { format!("{} {}%", t("يجري الترجمة…", "Translating…"), (d * 100.0) as u32) } else { t("الترجمة آلية وقد تخطئ. راجعها قبل استخدامها.", "Machine translation can be wrong. Read it before you use it.").into() };
+            }
+            Err(_) => {
+                (p.turning, p.side) = (None, false);
+                p.note = t("تعذّرت الترجمة. أعد المحاولة.", "Could not translate. Try again.").into();
+            }
+        }
+        drop(p);
+        self.face.refresh();
     }
 
     /// The microphone closes; what was said last is still on its way.
@@ -420,46 +606,9 @@ impl App {
         let _ = self.engine.send(Ask::Enough);
     }
 
-    /// The key whose letting go ends the speaking.
-    fn main_key(&self) -> u16 {
-        if self.turning.get() { VK_LMENU } else { self.trigger.get().vk() }
-    }
-
-    /// Ctrl and Alt, the left ones, whichever goes down first. True: this key was for them and for nothing else.
-    fn both(&self, vk: u16, down: bool) -> bool {
-        if !matches!(vk, VK_LMENU | VK_LCONTROL) {
-            return false;
-        }
-        let other = win::down(if vk == VK_LMENU { VK_LCONTROL } else { VK_LMENU });
-        if self.turning.get() {
-            if !down {
-                self.after.set(other);
-                self.up();
-                self.turning.set(false);
-            }
-            return true;
-        }
-        if self.after.get() {
-            // Until both are let go, neither begins anything.
-            self.after.set(down || other);
-            return true;
-        }
-        // The right Alt of some keyboards is told to Windows as Ctrl and Alt: that one writes letters.
-        if !down || !other || self.free.get() || self.ending.get() || win::down(VK_RMENU) || keys::beside(0) & (MOD_SHIFT | MOD_WIN) != 0 {
-            return false;
-        }
-        // The one that went down first may have begun an ordinary listening.
-        if self.held.replace(false) {
-            if self.spoilt.get() && !matches!(self.trigger.get(), Trigger::Alone(VK_LMENU | VK_LCONTROL)) {
-                self.held.set(true);
-                return false;
-            }
-            self.leave();
-        }
-        self.tapped.set(None);
-        self.turning.set(true);
-        self.down(false);
-        true
+    /// The key that is held now: the one that writes what was said, or the one that writes it in English.
+    fn current(&self) -> Trigger {
+        if self.turning.get() { self.english.get() } else { self.trigger.get() }
     }
 
     /// The key was for something else (Alt + Tab, a menu, a click): nothing is heard.
@@ -494,7 +643,7 @@ impl App {
         if self.free.get() {
             return self.comes_in();
         }
-        if !self.held.get() || self.spoilt.get() || !win::down(self.main_key()) {
+        if !self.held.get() || self.spoilt.get() || !win::down(self.current().vk()) {
             if !self.sure.get() {
                 self.leave();
             }
@@ -507,7 +656,7 @@ impl App {
         if self.mic.borrow().is_none() {
             if self.turning.get() && !turn::here(&tongues::folder()) {
                 self.spoil();
-                self.notice.say(t("الترجمة بتنزل مرة واحدة: الإعدادات، وبعدها اللغات", "The translation is brought once: Settings, then Languages"), 3600);
+                self.notice.say(t("لم تُنزَّل ملفات الترجمة بعد. افتح Nox Dictation لتنزيلها.", "Translation is not downloaded yet. Open Nox Dictation to get it."), 3600);
                 return;
             }
             let _ = self.engine.send(Ask::Wake(self.turning.get()));
@@ -517,7 +666,7 @@ impl App {
             return;
         }
         if !self.sure.replace(true) {
-            if let (Trigger::Alone(k), false) = (self.trigger.get(), self.turning.get()) {
+            if let Trigger::Alone(k) = self.current() {
                 *self.shield.borrow_mut() = Some(Shield::new(k));
             }
             if win::down(VK_MENU) {
@@ -536,7 +685,7 @@ impl App {
                 let _ = self.engine.send(Ask::Enough);
             }
             self.leave();
-            self.notice.say(t("مش لاقي مايك شغال. بص على إعدادات المايك في ويندوز", "No working microphone. Check Windows' microphone settings"), 3600);
+            self.notice.say(t("لا يوجد ميكروفون متاح. تحقق من إعدادات الصوت في ويندوز.", "No microphone found. Check your Windows sound settings."), 3600);
         } else if live {
             self.stop(HOLD);
             self.shown.set(true);
@@ -576,29 +725,20 @@ impl App {
 
     fn heard(&self, r: Result<String, String>, more: bool) {
         match r {
-            Err(_) => self.fail(t("حصلت مشكلة في المحرّك. جرّب تاني", "The engine had a problem. Try again"), 3200),
-            Ok(s) if s.trim().is_empty() => self.fail(t("ماسمعتش كلام", "I heard no words"), 1800),
+            Err(_) => self.fail(t("تعذّرت كتابة الكلام. أعد المحاولة.", "Something went wrong. Try again."), 3200),
+            Ok(s) if s.trim().is_empty() => self.fail(t("لم يُسمع أي كلام.", "No speech was heard."), 1800),
             Ok(s) => {
                 let s = s.trim().to_string();
                 // The next sentence comes after it, not against it.
                 let laid = if more { format!("{s} ") } else { s.clone() };
-                let time = unsafe {
-                    let mut n = std::mem::zeroed();
-                    GetLocalTime(&mut n);
-                    format!("{}:{:02}", n.wHour, n.wMinute)
-                };
                 let ok = win::copy(self.core, &laid);
-                {
-                    let mut said = self.said.borrow_mut();
-                    said.push_front((s, time));
-                    said.truncate(5);
-                }
+                self.remember(s);
                 self.face.refresh();
                 if ok {
                     self.tries.set(0);
                     self.paste();
                 } else {
-                    self.fail(t("الحافظة مشغولة. الكلام في نافذة البرنامج", "The clipboard is busy. The words are in the program's window"), 3400);
+                    self.fail(t("تعذّر النسخ. النص محفوظ في نافذة Nox Dictation.", "Could not copy. The text is in the Nox Dictation window."), 3400);
                 }
             }
         }
@@ -611,7 +751,7 @@ impl App {
             if self.tries.replace(self.tries.get() + 1) < 60 {
                 self.timer(PASTE, 50);
             } else {
-                self.fail(t("الكلام منسوخ. الصقه بـ Ctrl + V", "Copied. Paste it with Ctrl + V"), 3000);
+                self.fail(t("تم نسخ النص. الصقه بالضغط على Ctrl + V.", "Text copied. Press Ctrl + V to paste it."), 3000);
             }
             return;
         }
@@ -620,10 +760,10 @@ impl App {
             self.target.set(if self.free.get() { win::front() } else { 0 });
             self.ball_away();
             if win::secret() {
-                self.notice.say(t("دي خانة باسورد، فالكلام منسوخ بس", "This is a password box, so the words are only copied"), 3400);
+                self.notice.say(t("لا يُكتب النص في حقول كلمة المرور. تم نسخه فقط.", "Text is not typed into password fields. It was copied instead."), 3400);
                 return;
             }
-            self.notice.say(t("النافذة اتغيرت، فالكلام منسوخ. الصقه بـ Ctrl + V", "You changed windows, so it is only copied. Paste it with Ctrl + V"), 3400);
+            self.notice.say(t("تغيّرت النافذة، فتم نسخ النص. الصقه بالضغط على Ctrl + V.", "The window changed, so the text was copied. Press Ctrl + V to paste it."), 3400);
             return;
         }
         win::paste();
@@ -631,7 +771,7 @@ impl App {
             self.ball.set(State::Done);
         }
         if self.unsure.replace(false) {
-            self.notice.say(t("راجع المواعيد في الترجمة دي", "Check the hours in this translation"), 3400);
+            self.notice.say(t("راجع المواعيد في الترجمة قبل استخدامها.", "Check the times in this translation before you use it."), 3400);
         }
     }
 
@@ -657,9 +797,7 @@ impl App {
         if p.busy || p.queue.is_empty() {
             return;
         }
-        p.before.clear();
-        p.text.clear();
-        p.lines.clear();
+        p.clear(false);
         drop(p);
         self.next();
         self.face.paper();
@@ -678,7 +816,7 @@ impl App {
         }
         p.busy = true;
         p.done = 0.0;
-        p.note = t("بفتح الملف…", "Opening the file…").into();
+        p.note = t("يجري فتح الملف…", "Opening file…").into();
         p.began = Instant::now();
         let _ = self.engine.send(Ask::File(f, kept::lang()));
     }
@@ -715,9 +853,9 @@ impl App {
         p.text = format!("{}{text}", p.before);
         p.note = if done > 0.01 {
             let left = p.began.elapsed().mul_f32((1.0 - done) / done);
-            format!("{}% · {} {}", (done * 100.0) as u32, t("فاضل حوالي", "about"), long(left)) + t("", " left")
+            format!("{}% · {} {}", (done * 100.0) as u32, t("يتبقى نحو", "About"), long(left)) + t("", " left")
         } else {
-            t("بكتب…", "Writing…").into()
+            t("يجري الكتابة…", "Transcribing…").into()
         };
         drop(p);
         self.face.refresh();
@@ -729,7 +867,7 @@ impl App {
         p.note = match r {
             Err(_) => {
                 p.text = p.before.clone();
-                format!("«{}» {}", p.name, t("مش صوت أقدر أفتحه", "is not a sound I can open"))
+                t("تعذّر فتح الملف. جرّب ملف صوت أو فيديو آخر.", "Could not open this file. Try another audio or video file.").into()
             }
             Ok((text, lines, lang, seconds, took)) => {
                 // The times of two recordings one after the other would mean nothing.
@@ -739,11 +877,11 @@ impl App {
                 p.before += &text;
                 p.text = p.before.clone();
                 if !whole {
-                    t("وقفت. اللي اتكتب لحد هنا موجود", "Stopped. What was written so far is here").into()
+                    t("تم الإيقاف. النص المكتوب حتى الآن محفوظ هنا.", "Stopped. The text so far is here.").into()
                 } else if empty {
-                    t("ماسمعتش كلام في الملف ده", "I heard no words in this file").into()
+                    t("لا يوجد كلام مسموع في هذا الملف.", "No speech was found in this file.").into()
                 } else {
-                    format!("{} {} {}", long(Duration::from_secs_f64(seconds)), t("صوت، اتكتبت في", "of sound, written in"), long(took))
+                    format!("{} {} · {} {}", t("المدة", "Length"), long(Duration::from_secs_f64(seconds)), t("استغرقت الكتابة", "transcribed in"), long(took))
                 }
             }
         };
@@ -769,14 +907,14 @@ impl App {
         let n = match u {
             Newest => {
                 update::looked();
-                News::Note(t("إنت على أحدث نسخة", "You have the newest version"))
+                News::Note(t("هذا أحدث إصدار.", "You have the latest version."))
             }
             Found(v, size) => {
                 update::looked();
                 self.tray_note(NIM_MODIFY, |d| {
                     d.uFlags = NIF_INFO;
                     copy_w(&mut d.szInfoTitle, kept::NAME);
-                    copy_w(&mut d.szInfo, t("فيه نسخة جديدة. دوس هنا لو عايزها.", "There is a newer version. Click here if you want it."));
+                    copy_w(&mut d.szInfo, t("يتوفر إصدار جديد. اضغط هنا لعرضه.", "A new version is available. Click to see it."));
                 });
                 News::Found(v, size)
             }
@@ -786,12 +924,12 @@ impl App {
                 if std::process::Command::new(setup).arg("--update").spawn().is_ok() {
                     News::Bringing(1.0)
                 } else {
-                    News::Note(t("ماعرفتش أشغّل التحديث. جرّب تاني", "The update would not start. Try again"))
+                    News::Note(t("تعذّر بدء التحديث. أعد المحاولة.", "The update could not start. Try again."))
                 }
             }
-            Failed(Why::Net) => News::Note(t("مفيش نت دلوقتي. جرّب بعد شوية", "No internet now. Try again in a while")),
-            Failed(Why::Busy) => News::Note(t("GitHub مشغول. جرّب بعد ساعة", "GitHub is busy. Try again in an hour")),
-            Failed(Why::Damaged) => News::Note(t("التحديث وصل ناقص، فماركّبتوش", "The update arrived damaged, so it was not used")),
+            Failed(Why::Net) => News::Note(t("تعذّر الاتصال بالإنترنت. تحقق من الاتصال ثم أعد المحاولة.", "No internet connection. Check it and try again.")),
+            Failed(Why::Busy) => News::Note(t("الخادم مشغول حاليًا. أعد المحاولة بعد ساعة.", "The server is busy. Try again in an hour.")),
+            Failed(Why::Damaged) => News::Note(t("لم يكتمل تنزيل التحديث. أعد المحاولة.", "The update did not download correctly. Try again.")),
         };
         *self.news.borrow_mut() = n;
         self.face.refresh();
@@ -826,11 +964,12 @@ impl App {
         unsafe {
             let m = CreatePopupMenu();
             let add = |id: usize, s: &str, off: bool| AppendMenuW(m, if off { MF_GRAYED } else { MF_STRING } | if ar { 0x2000 } else { 0 }, id, win::w(s).as_ptr());
-            add(1, t("افتح", "Open"), false);
-            add(2, t("انسخ آخر كلام", "Copy the last words"), last.is_none());
+            add(1, t("فتح Nox Dictation", "Open Nox Dictation"), false);
+            add(2, t("نسخ آخر نص", "Copy last text"), last.is_none());
+            add(5, t("تسجيل ملاحظة", "Record a note"), false);
             add(3, t("الإعدادات", "Settings"), false);
             AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
-            add(4, t("اقفل البرنامج", "Quit"), false);
+            add(4, t("إنهاء البرنامج", "Quit"), false);
             let mut p = POINT { x: 0, y: 0 };
             GetCursorPos(&mut p);
             SetForegroundWindow(self.core);
@@ -846,6 +985,10 @@ impl App {
                     self.face.settings();
                 }
                 4 => self.quit(),
+                5 => {
+                    self.face.open();
+                    self.record(false);
+                }
                 _ => {}
             }
         }
@@ -870,7 +1013,30 @@ impl App {
                 self.unsure.set(r.as_ref().is_ok_and(|r| !r.1));
                 self.heard(r.map(|r| r.0), false);
             }
-            Event::Engine(job::Told::Said(s)) => self.heard(Ok(s), true),
+            Event::Engine(job::Told::Said(s, english)) if self.noting.get() => {
+                {
+                    let mut p = self.paper.borrow_mut();
+                    let p = &mut *p;
+                    for (to, s) in [(&mut p.text, Some(&s)), (&mut p.other, p.side.then(|| english.as_ref().unwrap_or(&s)))] {
+                        if let Some(s) = s {
+                            if !to.is_empty() && !to.ends_with(char::is_whitespace) {
+                                // Another script begins on a line of its own: in one line their full stops stand on the wrong side.
+                                let last = to.chars().rev().find(|c| c.is_alphabetic());
+                                let first = s.chars().find(|c| c.is_alphabetic());
+                                to.push_str(if last.zip(first).is_some_and(|(a, b)| a.is_ascii() != b.is_ascii()) { "\r\n" } else { " " });
+                            }
+                            to.push_str(s);
+                            // English among Arabic: this mark, which nobody sees, keeps its full stop at its end.
+                            if s.is_ascii() && to.chars().any(|c| ('\u{0621}'..='\u{064A}').contains(&c)) {
+                                to.push(MARK);
+                            }
+                        }
+                    }
+                }
+                self.face.refresh();
+            }
+            Event::Engine(job::Told::Said(s, _)) => self.heard(Ok(s), true),
+            Event::Engine(job::Told::Turned(r)) => self.turned(r),
             Event::Engine(job::Told::Over) => {
                 // By itself, after a silence; or after the last words.
                 if self.free.replace(false) {
@@ -881,14 +1047,20 @@ impl App {
                     self.shown.set(false);
                 }
                 self.ball.rest();
+                self.note_over();
             }
             Event::Tongue(p, r) => {
                 self.coming.set(None);
                 match r {
                     Ok(d) if d < 1.0 => self.coming.set(Some((p, d))),
-                    Ok(_) => self.anew(),
-                    Err(update::Why::Damaged) => self.face.say(t("اللغة وصلت ناقصة، فماركّبتهاش. جرّب تاني", "The language arrived damaged, so it was not used. Try again")),
-                    Err(_) => self.face.say(t("مفيش نت دلوقتي. جرّب بعد شوية", "No internet now. Try again in a while")),
+                    Ok(_) => {
+                        self.anew();
+                        if p == TURN && self.face.waits() {
+                            self.wants.set(true);
+                        }
+                    }
+                    Err(update::Why::Damaged) => self.face.say(t("لم يكتمل التنزيل. أعد المحاولة.", "The download did not finish. Try again.")),
+                    Err(_) => self.face.say(t("تعذّر الاتصال بالإنترنت. تحقق من الاتصال ثم أعد المحاولة.", "No internet connection. Check it and try again.")),
                 }
                 self.face.refresh();
             }
@@ -906,7 +1078,7 @@ impl App {
             Event::Setup(None, Err(_)) => {
                 self.putting.set(None);
                 *self.pack.borrow_mut() = setup::pack();
-                self.face.say(t("ماعرفتش أثبّته. اتأكد إن فيه مساحة وجرّب تاني.", "It could not be installed. Check there is room and try again."));
+                self.face.say(t("تعذّر التثبيت. تأكد من توفر مساحة كافية ثم أعد المحاولة.", "Could not install. Check your free space and try again."));
                 self.face.refresh();
             }
         }
@@ -941,20 +1113,28 @@ unsafe extern "system" fn core_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             }
             return unsafe { DefWindowProcW(h, m, w, l) };
         }
-        WM_HOTKEY if a.turning.get() && !a.sure.get() => {
-            // Ctrl + Alt + the key that was chosen.
-            a.leave();
-            a.turning.set(false);
-            a.after.set(true);
+        WM_HOTKEY if !a.held.get() => {
+            if !a.ending.get() {
+                a.turning.set(w == 2);
+            }
             a.down(false);
         }
-        WM_HOTKEY if !a.held.get() => a.down(false),
         WM_TIMER => match w {
             HOLD => a.hold(),
             TAIL => a.write(),
             PASTE => a.paste(),
+            NOTE => {
+                if a.noting.get() && a.free.get() && a.shown.get() {
+                    {
+                        let mut p = a.paper.borrow_mut();
+                        let n = p.began.elapsed().as_secs();
+                        p.note = format!("{} · {}:{:02}", t("يجري الاستماع", "Listening"), n / 60, n % 60);
+                    }
+                    a.face.refresh();
+                }
+            }
             WATCH => {
-                if a.sure.get() && !a.ending.get() && (!win::down(a.main_key()) || a.since.get().elapsed() > Duration::from_secs(300)) {
+                if a.sure.get() && !a.ending.get() && (!win::down(a.current().vk()) || a.since.get().elapsed() > Duration::from_secs(300)) {
                     a.held.set(false);
                     a.let_go();
                 }

@@ -318,9 +318,14 @@ impl Canvas {
         unsafe {
             let old = SelectObject(self.dc, font(r) as _);
             SetTextColor(self.dc, colorref(c));
+            let said = r == WORDS;
             let by = if side == Side::Middle && !lines { settle(self.dc, (s(r.px as f32), r.weight), t.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))) } else { 0 };
             let mut r = RECT { left: b.x, top: b.y + by, right: b.x + b.w, bottom: b.y + b.h + by };
-            DrawTextW(self.dc, win::w(t).as_mut_ptr(), -1, &mut r, flags(side, lines));
+            // What somebody said reads its own way, whichever way the window does.
+            let own = if said { t.chars().find(|c| c.is_alphabetic()).map(|c| ('\u{0590}'..='\u{08FF}').contains(&c)) } else { None };
+            let how = flags(side, lines);
+            let how = own.map_or(how, |rtl| if rtl { how | DT_RTLREADING } else { how & !DT_RTLREADING });
+            DrawTextW(self.dc, win::w(t).as_mut_ptr(), -1, &mut r, how);
             SelectObject(self.dc, old);
         }
     }
