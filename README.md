@@ -1,0 +1,69 @@
+<p align="center"><img src="docs/name.png" width="420" alt="nox dictation"></p>
+
+<p align="center">Hold a key, speak Arabic or English, let go: the words are written where you were.<br>
+On your own Windows computer. No account, no internet, nothing sent anywhere.</p>
+
+<p align="center"><a href="https://github.com/iAhmadMostafa/nox-dictation/releases/latest/download/NoxDictation-Setup.exe"><b>Download for Windows</b></a> (about 70 MB) · <a href="README.ar.md">بالعربي</a></p>
+
+<p align="center"><img src="docs/moment.webp" width="760" alt="The orb moves with a voice, shrinks and turns while it thinks, and the sentence appears"></p>
+
+## What it does
+
+- **Writes what you say, anywhere.** Hold the left Alt in any program, speak, and let go. The sentence is pasted at your cursor, and copied too.
+- **Understands Egyptian Arabic and English.** It tells which one you are speaking, and writes the English terms people say in the middle of Arabic.
+- **Writes recordings.** Drop a voice note, a lecture or a video on its window: mp3, m4a, wav, ogg, opus, flac, wma, mp4, webm and more.
+- **Your key.** Choose another one in the settings: right Ctrl, F8, Ctrl + Space, whatever suits you.
+- **Arabic and English face, light and dark.**
+
+<p align="center"><img src="docs/pages.png" width="860" alt="The window in Arabic and in English"></p>
+
+## Light on the computer
+
+Written from top to bottom in Rust. Measured on a laptop from 2019 (Core i7-10510U, 8 GB):
+
+| | |
+|---|---|
+| The program itself | 2 MB |
+| Memory while it waits | about 2 MB, and no processor |
+| Memory while it writes | about 80 MB, let go twenty seconds later |
+| A sentence of five seconds | written about 0.7 seconds after you let go |
+| A recording of 7.5 minutes | written in about 45 seconds |
+
+## Private
+
+Sound is turned into words on your computer and then forgotten. Nothing you say is saved to the disk or sent. The last five sentences stay in memory, to copy again, until you close the program.
+
+It follows the keyboard only to know when your key is held; it never keeps or sends what you type. The one thing it asks of the internet is whether there is a newer version, once a week, and you can switch that off.
+
+## Installing
+
+1. Download [NoxDictation-Setup.exe](https://github.com/iAhmadMostafa/nox-dictation/releases/latest/download/NoxDictation-Setup.exe) and open it. Windows 10 or 11, 64 bit.
+2. Windows may say it does not know this program, because it is new and not signed yet. Choose **More info**, then **Run anyway**. Each release shows the file's SHA-256, if you want to check it first.
+3. Hold the left Alt and speak.
+
+It installs for you alone and needs no administrator. To take it off: Settings, Apps, Nox Dictation, Uninstall.
+
+## Good to know
+
+- It can hear a word wrong, as any dictation can: read what matters before you send it.
+- Arabic is tuned for Egyptian speech. Other dialects work less well.
+- In a program that runs as administrator, Windows does not let other programs see the key.
+- Something wrong? [Tell me here](https://github.com/iAhmadMostafa/nox-dictation/issues).
+
+## Building it
+
+You need [Rust](https://rustup.rs) 1.90 or newer, and the four model files from [TinyASR](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models) in one folder: `ar.tzf.gz`, `en-ru-uk.tzf.gz`, `tinylid.bin.gz`, `silero_vad.onnx.gz`.
+
+```
+cargo test --lib
+cargo build --release --bin NoxDictation --example pack
+target\release\examples\pack.exe target\release\NoxDictation.exe <folder of the models> out
+```
+
+`out` then holds the program and its setup file.
+
+## Thanks and licence
+
+The ear is [TinyASR](https://github.com/dkaraush/tinyasr) with its own models, and [Silero VAD](https://github.com/snakers4/silero-vad) hears where speech begins. The typeface is [Readex Pro](https://github.com/ThomasJockin/readexpro). See [NOTICES.txt](NOTICES.txt).
+
+The code is under the [Apache License 2.0](LICENSE). The NOX name and logo are not part of that licence.

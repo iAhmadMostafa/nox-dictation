@@ -1,0 +1,776 @@
+//! The program: hold the key, speak, let go, and the words are written where you were.
+
+use crate::face::Face;
+use crate::float::{Ball, Notice};
+use crate::hear::Lang;
+use crate::job::{self, Ask};
+use crate::keys::{self, Raw, Shield, Trigger};
+use crate::mic::Mic;
+use crate::orb::State;
+use crate::words::t;
+use crate::{kept, setup, update, win};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::ptr::null_mut;
+use std::sync::{Arc, mpsc::Sender};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::{DataExchange::COPYDATASTRUCT, SystemInformation::GetLocalTime},
+    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+
+const EVENT: u32 = WM_APP + 1;
+pub const QUIT: u32 = WM_APP + 2;
+const SHOW: u32 = WM_APP + 3;
+const TRAY: u32 = WM_APP + 4;
+
+const HOLD: usize = 1;
+const WATCH: usize = 2;
+const TAIL: usize = 3;
+const PASTE: usize = 4;
+const WEEK: usize = 5;
+
+pub enum Event {
+    Engine(job::Told),
+    Update(update::Told),
+    Setup(Option<f32>, Result<PathBuf, String>),
+}
+
+/// What is told from another thread to the program's own.
+#[derive(Clone, Copy)]
+pub struct Post(usize);
+impl Post {
+    pub fn send(self, e: Event) {
+        let p = Box::into_raw(Box::new(e));
+        if unsafe { PostMessageW(self.0 as HWND, EVENT, 0, p as LPARAM) } == 0 {
+            drop(unsafe { Box::from_raw(p) });
+        }
+    }
+}
+
+/// A recording on its way to words.
+pub struct Paper {
+    pub queue: VecDeque<PathBuf>,
+    pub name: String,
+    /// The words of the files before this one.
+    before: String,
+    pub text: String,
+    pub done: f32,
+    pub note: String,
+    pub busy: bool,
+    pub lang: Lang,
+    began: Instant,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum News {
+    Quiet,
+    Looking,
+    Found(String, u64),
+    Bringing(f32),
+    Note(&'static str),
+}
+
+pub struct App {
+    core: HWND,
+    pub face: Face,
+    ball: &'static Ball,
+    notice: Notice,
+    engine: Sender<Ask>,
+    test: Option<Arc<Vec<i16>>>,
+    mic: RefCell<Option<Mic>>,
+    shield: RefCell<Option<Shield>>,
+    pub trigger: Cell<Trigger>,
+    /// Another key is being chosen: what is pressed now is the choice.
+    pub choosing: Cell<bool>,
+    alone: Cell<u16>,
+    /// The modifiers held while choosing, followed one by one: asked of Windows later, a quick hand has let go of them.
+    with: Cell<u32>,
+    held: Cell<bool>,
+    spoilt: Cell<bool>,
+    /// Held long enough to be a wish to speak; and the orb is there.
+    sure: Cell<bool>,
+    shown: Cell<bool>,
+    ending: Cell<bool>,
+    since: Cell<Instant>,
+    tries: Cell<u32>,
+    /// What was said since the program began, newest first. In memory only.
+    pub said: RefCell<VecDeque<(String, String)>>,
+    pub paper: RefCell<Paper>,
+    pub news: RefCell<News>,
+    tray: Cell<bool>,
+    arrived: Cell<u32>,
+    /// Set in the setup file: what it carries.
+    pub pack: RefCell<Option<setup::Pack>>,
+    pub starts: Cell<bool>,
+    pub putting: Cell<Option<f32>>,
+}
+
+thread_local!(static APP: Cell<Option<&'static App>> = const { Cell::new(None) });
+
+/// The program, from its own thread.
+pub fn app() -> &'static App {
+    APP.get().expect("the program's own thread")
+}
+
+fn level() -> f32 {
+    app().mic.borrow().as_ref().map_or(0.0, |m| m.level())
+}
+
+pub struct Start {
+    pub quiet: bool,
+    pub settings: bool,
+    pub files: Vec<PathBuf>,
+    pub test: Option<PathBuf>,
+    pub pack: Option<setup::Pack>,
+}
+
+/// Is it running already? Then it is only shown, and given the files.
+fn other(s: &Start) -> bool {
+    unsafe {
+        let h = FindWindowW(win::w("NoxDictation.Core").as_ptr(), std::ptr::null());
+        if h.is_null() {
+            return false;
+        }
+        AllowSetForegroundWindow(u32::MAX);
+        let all: Vec<String> = s.files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        let b = win::w(&all.join("\n"));
+        let c = COPYDATASTRUCT { dwData: 1, cbData: b.len() as u32 * 2, lpData: b.as_ptr() as _ };
+        SendMessageTimeoutW(h, WM_COPYDATA, 0, &c as *const _ as LPARAM, SMTO_ABORTIFHUNG, 3000, null_mut());
+        true
+    }
+}
+
+pub fn run(s: Start) {
+    if s.pack.is_none() && other(&s) {
+        return;
+    }
+    let class = if s.pack.is_some() { "NoxDictation.Setup" } else { "NoxDictation.Core" };
+    let core = win::window(class, Some(core_proc), kept::NAME, WS_POPUP, WS_EX_TOOLWINDOW, (0, 0, 0, 0), null_mut());
+    let post = Post(core as usize);
+    let here = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("engine"))).unwrap_or_default();
+    let test = s.test.and_then(|f| std::fs::read(f).ok()).map(|b| Arc::new(b[44.min(b.len())..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()));
+    let a: &'static App = Box::leak(Box::new(App {
+        core,
+        face: Face::default(),
+        ball: Ball::new(level),
+        notice: Notice::new(),
+        engine: job::start(here, move |t| post.send(Event::Engine(t))),
+        test,
+        mic: RefCell::new(None),
+        shield: RefCell::new(None),
+        trigger: Cell::new(kept::trigger()),
+        choosing: Cell::new(false),
+        alone: Cell::new(0),
+        with: Cell::new(0),
+        held: Cell::new(false),
+        spoilt: Cell::new(false),
+        sure: Cell::new(false),
+        shown: Cell::new(false),
+        ending: Cell::new(false),
+        since: Cell::new(Instant::now()),
+        tries: Cell::new(0),
+        said: RefCell::default(),
+        paper: RefCell::new(Paper { queue: VecDeque::new(), name: String::new(), before: String::new(), text: String::new(), done: 0.0, note: String::new(), busy: false, lang: Lang::Ar, began: Instant::now() }),
+        news: RefCell::new(News::Quiet),
+        tray: Cell::new(false),
+        arrived: Cell::new(unsafe { RegisterWindowMessageW(win::w("TaskbarCreated").as_ptr()) }),
+        pack: RefCell::new(s.pack),
+        starts: Cell::new(true),
+        putting: Cell::new(None),
+    }));
+    APP.set(Some(a));
+    if a.pack.borrow().is_some() {
+        a.face.open();
+    } else {
+        keys::listen(core, false, true);
+        a.ask_key(true);
+        a.put_tray();
+        unsafe { SetTimer(core, WEEK, 5 * 60_000, None) };
+        if !s.quiet || !s.files.is_empty() {
+            a.face.open();
+            if s.settings {
+                a.face.settings();
+            }
+            a.add(s.files);
+        }
+    }
+    unsafe {
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            // While a key is being chosen, it is not also pressed on what is in front.
+            if a.choosing.get() && matches!(m.message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR) {
+                continue;
+            }
+            if !a.face.keys(&m) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+    }
+}
+
+impl App {
+    pub fn post(&self) -> Post {
+        Post(self.core as usize)
+    }
+
+    fn timer(&self, id: usize, ms: u32) {
+        unsafe { SetTimer(self.core, id, ms, None) };
+    }
+
+    fn stop(&self, id: usize) {
+        unsafe { KillTimer(self.core, id) };
+    }
+
+    pub fn quit(&self) {
+        self.tray_note(NIM_DELETE, |_| {});
+        unsafe { PostQuitMessage(0) };
+    }
+
+    // ---- The key ----
+
+    /// A key with others beside it is asked of Windows, which then keeps it from the program in front. False: somebody has it.
+    fn ask_key(&self, on: bool) -> bool {
+        unsafe {
+            UnregisterHotKey(self.core, 1);
+            match self.trigger.get() {
+                Trigger::With(m, k) if on => RegisterHotKey(self.core, 1, m | MOD_NOREPEAT, k as u32) != 0,
+                _ => true,
+            }
+        }
+    }
+
+    pub fn choose(&self, on: bool) {
+        self.choosing.set(on);
+        self.alone.set(0);
+        self.with.set(keys::beside(0) & !MOD_WIN);
+        self.ask_key(!on);
+    }
+
+    fn chosen(&self, t: Trigger) {
+        let was = self.trigger.replace(t);
+        self.choosing.set(false);
+        if t.allowed() && self.ask_key(true) {
+            kept::set_trigger(t);
+            self.face.say("");
+        } else {
+            self.trigger.set(was);
+            self.ask_key(true);
+            self.face.say(if t.allowed() { crate::words::t("الزرار ده واخده برنامج تاني. جرّب غيره.", "Another program has that key. Try a different one.") } else { crate::words::t("الزرار ده بتكتب بيه. زوّد معاه Ctrl أو Alt.", "You write with that key. Add Ctrl or Alt to it.") });
+        }
+        self.face.refresh();
+    }
+
+    fn raw(&self, r: Raw) {
+        let own = self.trigger.get();
+        match r {
+            Raw::Mouse if self.held.get() && matches!(own, Trigger::Alone(_)) => self.spoil(),
+            Raw::Mouse => {}
+            Raw::Key(vk, down) if self.choosing.get() => {
+                let modifier = (VK_LSHIFT..=VK_RMENU).contains(&vk);
+                if vk == VK_ESCAPE {
+                    if down {
+                        self.choose(false);
+                        self.face.refresh();
+                    }
+                } else if modifier {
+                    let bit = match vk {
+                        VK_LMENU | VK_RMENU => MOD_ALT,
+                        VK_LCONTROL | VK_RCONTROL => MOD_CONTROL,
+                        _ => MOD_SHIFT,
+                    };
+                    self.with.set(if down { self.with.get() | bit } else { self.with.get() & !bit });
+                    // Let go with nothing pressed beside it, it is wanted by itself.
+                    if down {
+                        self.alone.set(vk);
+                    } else if self.alone.get() == vk {
+                        self.chosen(Trigger::Alone(vk));
+                    }
+                } else if down && !matches!(vk, VK_LWIN | VK_RWIN) {
+                    self.chosen(Trigger::With(self.with.get(), vk));
+                }
+            }
+            Raw::Key(vk, down) => match own {
+                Trigger::Alone(k) if vk == k => {
+                    if !down {
+                        self.up();
+                    } else if !self.held.get() {
+                        // The right Alt of some keyboards comes with a left Ctrl of its own.
+                        let beside = keys::beside(k) & if k == VK_RMENU { !MOD_CONTROL } else { !0 };
+                        self.down(beside != 0 || win::down(VK_LBUTTON) || win::down(VK_RBUTTON));
+                    }
+                }
+                Trigger::Alone(k) if down && self.held.get() => {
+                    if win::down(k) {
+                        self.spoil();
+                    } else {
+                        self.held.set(false);
+                        keys::listen(self.core, true, false);
+                    }
+                }
+                Trigger::With(_, k) if vk == k && !down => self.up(),
+                _ => {}
+            },
+        }
+    }
+
+    fn down(&self, spoilt: bool) {
+        self.held.set(true);
+        self.spoilt.set(spoilt);
+        if matches!(self.trigger.get(), Trigger::Alone(_)) {
+            keys::listen(self.core, true, true);
+        }
+        if !spoilt && self.mic.borrow().is_none() {
+            self.sure.set(false);
+            self.shown.set(false);
+            self.since.set(Instant::now());
+            self.timer(HOLD, 30);
+        }
+    }
+
+    fn up(&self) {
+        if !self.held.replace(false) {
+            return;
+        }
+        keys::listen(self.core, true, false);
+        if self.sure.get() {
+            self.let_go();
+        } else {
+            self.leave();
+        }
+    }
+
+    /// The key was for something else (Alt + Tab, a menu, a click): nothing is heard.
+    fn spoil(&self) {
+        self.spoilt.set(true);
+        if !self.ending.get() {
+            self.leave();
+        }
+    }
+
+    fn leave(&self) {
+        self.stop(HOLD);
+        self.stop(WATCH);
+        self.sure.set(false);
+        self.shield.take();
+        if let Some(m) = self.mic.take() {
+            m.leave();
+        }
+        if self.shown.replace(false) {
+            self.ball.set(State::Away);
+        }
+    }
+
+    /// The key is down. The microphone opens after a moment (not at once: Alt + Tab would wake it each time), so that it hears
+    /// before the first word; after a third of a second it is a wish to speak; and the orb shows only when sound is truly
+    /// coming in.
+    fn hold(&self) {
+        if !self.held.get() || self.spoilt.get() || !win::down(self.trigger.get().vk()) {
+            if !self.sure.get() {
+                self.leave();
+            }
+            return;
+        }
+        let ms = self.since.get().elapsed().as_millis();
+        if ms < 140 {
+            return;
+        }
+        if self.mic.borrow().is_none() {
+            let _ = self.engine.send(Ask::Wake);
+            *self.mic.borrow_mut() = Some(Mic::open(self.test.clone()));
+        }
+        if ms < 340 {
+            return;
+        }
+        if !self.sure.replace(true) {
+            if let Trigger::Alone(k) = self.trigger.get() {
+                *self.shield.borrow_mut() = Some(Shield::new(k));
+            }
+            if win::down(VK_MENU) {
+                win::quiet_alt();
+            }
+            self.timer(WATCH, 200);
+        }
+        let (live, failed) = self.mic.borrow().as_ref().map_or((false, true), |m| (m.live(), m.failed()));
+        if failed {
+            self.leave();
+            self.notice.say(t("مش لاقي مايك شغال. بص على إعدادات المايك في ويندوز", "No working microphone. Check Windows' microphone settings"), 3600);
+        } else if live {
+            self.stop(HOLD);
+            self.shown.set(true);
+            self.notice.hide();
+            self.ball.set(State::Hear);
+        }
+    }
+
+    /// Let go: it hears a moment longer, for the end of the last word.
+    fn let_go(&self) {
+        if self.mic.borrow().is_none() || self.ending.replace(true) {
+            return;
+        }
+        self.stop(HOLD);
+        self.shield.take();
+        self.timer(TAIL, 320);
+    }
+
+    fn write(&self) {
+        self.stop(TAIL);
+        self.stop(WATCH);
+        self.ending.set(false);
+        self.sure.set(false);
+        self.shown.set(false);
+        let Some(m) = self.mic.take() else { return };
+        let pcm = m.stop();
+        if pcm.len() < 7200 {
+            self.ball.set(State::Away);
+            return;
+        }
+        self.ball.set(State::Think);
+        let _ = self.engine.send(Ask::Clip(pcm, kept::lang()));
+    }
+
+    // ---- The words ----
+
+    fn heard(&self, r: Result<String, String>) {
+        match r {
+            Err(_) => self.fail(t("حصلت مشكلة في المحرّك. جرّب تاني", "The engine had a problem. Try again"), 3200),
+            Ok(s) if s.trim().is_empty() => self.fail(t("ماسمعتش كلام", "I heard no words"), 1800),
+            Ok(s) => {
+                let s = s.trim().to_string();
+                let time = unsafe {
+                    let mut n = std::mem::zeroed();
+                    GetLocalTime(&mut n);
+                    format!("{}:{:02}", n.wHour, n.wMinute)
+                };
+                let ok = win::copy(self.core, &s);
+                {
+                    let mut said = self.said.borrow_mut();
+                    said.push_front((s, time));
+                    said.truncate(5);
+                }
+                self.face.refresh();
+                if ok {
+                    self.tries.set(0);
+                    self.paste();
+                } else {
+                    self.fail(t("الحافظة مشغولة. الكلام في نافذة البرنامج", "The clipboard is busy. The words are in the program's window"), 3400);
+                }
+            }
+        }
+    }
+
+    /// Ctrl + V, once no other key is down to change what it means.
+    fn paste(&self) {
+        self.stop(PASTE);
+        if self.held.get() || keys::beside(0) != 0 {
+            if self.tries.replace(self.tries.get() + 1) < 60 {
+                self.timer(PASTE, 50);
+            } else {
+                self.fail(t("الكلام منسوخ. الصقه بـ Ctrl + V", "Copied. Paste it with Ctrl + V"), 3000);
+            }
+            return;
+        }
+        win::paste();
+        if !self.shown.get() {
+            self.ball.set(State::Done);
+        }
+    }
+
+    /// Something to say in words. If somebody is already speaking again, the orb stays with them.
+    fn fail(&self, words: &str, ms: u32) {
+        if !self.shown.get() {
+            self.ball.set(State::Away);
+            self.notice.say(words, ms);
+        }
+    }
+
+    // ---- Recordings ----
+
+    pub fn add(&self, files: Vec<PathBuf>) {
+        let mut p = self.paper.borrow_mut();
+        p.queue.extend(files.into_iter().filter(|f| f.is_file()));
+        if p.busy || p.queue.is_empty() {
+            return;
+        }
+        p.before.clear();
+        p.text.clear();
+        drop(p);
+        self.next();
+        self.face.paper();
+    }
+
+    fn next(&self) {
+        let mut p = self.paper.borrow_mut();
+        let Some(f) = p.queue.pop_front() else {
+            p.busy = false;
+            return;
+        };
+        p.name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if !p.queue.is_empty() || !p.before.is_empty() {
+            let gap = if p.before.is_empty() { "" } else { "\r\n\r\n" };
+            p.before = format!("{}{gap}{}\r\n\r\n", p.before, p.name);
+        }
+        p.busy = true;
+        p.done = 0.0;
+        p.note = t("بفتح الملف…", "Opening the file…").into();
+        p.began = Instant::now();
+        let _ = self.engine.send(Ask::File(f, kept::lang()));
+    }
+
+    pub fn stop_paper(&self) {
+        self.paper.borrow_mut().queue.clear();
+        let _ = self.engine.send(Ask::Stop);
+    }
+
+    fn part(&self, done: f32, text: String, lang: Lang) {
+        let mut p = self.paper.borrow_mut();
+        p.done = done;
+        p.lang = lang;
+        p.text = format!("{}{text}", p.before);
+        p.note = if done > 0.01 {
+            let left = p.began.elapsed().mul_f32((1.0 - done) / done);
+            format!("{}% · {} {}", (done * 100.0) as u32, t("فاضل حوالي", "about"), long(left)) + t("", " left")
+        } else {
+            t("بكتب…", "Writing…").into()
+        };
+        drop(p);
+        self.face.refresh();
+    }
+
+    fn filed(&self, r: Result<(String, Lang, f64, Duration), String>, whole: bool) {
+        let mut p = self.paper.borrow_mut();
+        p.done = 1.0;
+        p.note = match r {
+            Err(_) => {
+                p.text = p.before.clone();
+                format!("«{}» {}", p.name, t("مش صوت أقدر أفتحه", "is not a sound I can open"))
+            }
+            Ok((text, lang, seconds, took)) => {
+                let empty = text.is_empty();
+                p.lang = lang;
+                p.before += &text;
+                p.text = p.before.clone();
+                if !whole {
+                    t("وقفت. اللي اتكتب لحد هنا موجود", "Stopped. What was written so far is here").into()
+                } else if empty {
+                    t("ماسمعتش كلام في الملف ده", "I heard no words in this file").into()
+                } else {
+                    format!("{} {} {}", long(Duration::from_secs_f64(seconds)), t("صوت، اتكتبت في", "of sound, written in"), long(took))
+                }
+            }
+        };
+        drop(p);
+        self.next();
+        self.face.refresh();
+    }
+
+    // ---- A newer version ----
+
+    pub fn update(&self, bring: bool) {
+        if matches!(*self.news.borrow(), News::Looking | News::Bringing(_)) {
+            return;
+        }
+        *self.news.borrow_mut() = News::Looking;
+        self.face.refresh();
+        let p = self.post();
+        std::thread::spawn(move || update::look(bring, |t| p.send(Event::Update(t))));
+    }
+
+    fn told(&self, u: update::Told) {
+        use update::{Told::*, Why};
+        let n = match u {
+            Newest => {
+                update::looked();
+                News::Note(t("إنت على أحدث نسخة", "You have the newest version"))
+            }
+            Found(v, size) => {
+                update::looked();
+                self.tray_note(NIM_MODIFY, |d| {
+                    d.uFlags = NIF_INFO;
+                    copy_w(&mut d.szInfoTitle, kept::NAME);
+                    copy_w(&mut d.szInfo, t("فيه نسخة جديدة. دوس هنا لو عايزها.", "There is a newer version. Click here if you want it."));
+                });
+                News::Found(v, size)
+            }
+            Part(p) => News::Bringing(p),
+            Ready(setup) => {
+                // The new one closes this one, puts itself in its place and starts again.
+                if std::process::Command::new(setup).arg("--update").spawn().is_ok() {
+                    News::Bringing(1.0)
+                } else {
+                    News::Note(t("ماعرفتش أشغّل التحديث. جرّب تاني", "The update would not start. Try again"))
+                }
+            }
+            Failed(Why::Net) => News::Note(t("مفيش نت دلوقتي. جرّب بعد شوية", "No internet now. Try again in a while")),
+            Failed(Why::Busy) => News::Note(t("GitHub مشغول. جرّب بعد ساعة", "GitHub is busy. Try again in an hour")),
+            Failed(Why::Damaged) => News::Note(t("التحديث وصل ناقص، فماركّبتوش", "The update arrived damaged, so it was not used")),
+        };
+        *self.news.borrow_mut() = n;
+        self.face.refresh();
+    }
+
+    // ---- Beside the clock ----
+
+    fn tray_note(&self, what: u32, set: impl Fn(&mut NOTIFYICONDATAW)) {
+        unsafe {
+            let mut d: NOTIFYICONDATAW = std::mem::zeroed();
+            d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            d.hWnd = self.core;
+            d.uID = 1;
+            set(&mut d);
+            Shell_NotifyIconW(what, &d);
+        }
+    }
+
+    fn put_tray(&self) {
+        self.tray_note(NIM_ADD, |d| unsafe {
+            d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            d.uCallbackMessage = TRAY;
+            d.hIcon = LoadImageW(win::instance(), 1 as *const u16, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0) as _;
+            copy_w(&mut d.szTip, kept::NAME);
+        });
+        self.tray.set(true);
+    }
+
+    fn menu(&self) {
+        let last = self.said.borrow().front().map(|s| s.0.clone());
+        let ar = crate::words::arabic();
+        unsafe {
+            let m = CreatePopupMenu();
+            let add = |id: usize, s: &str, off: bool| AppendMenuW(m, if off { MF_GRAYED } else { MF_STRING } | if ar { 0x2000 } else { 0 }, id, win::w(s).as_ptr());
+            add(1, t("افتح", "Open"), false);
+            add(2, t("انسخ آخر كلام", "Copy the last words"), last.is_none());
+            add(3, t("الإعدادات", "Settings"), false);
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+            add(4, t("اقفل البرنامج", "Quit"), false);
+            let mut p = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut p);
+            SetForegroundWindow(self.core);
+            let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | if ar { TPM_LAYOUTRTL } else { 0 }, p.x, p.y, 0, self.core, std::ptr::null());
+            DestroyMenu(m);
+            match c {
+                1 => self.face.open(),
+                2 => {
+                    win::copy(self.core, &last.unwrap_or_default());
+                }
+                3 => {
+                    self.face.open();
+                    self.face.settings();
+                }
+                4 => self.quit(),
+                _ => {}
+            }
+        }
+    }
+
+    // ---- The setup file ----
+
+    pub fn install(&self) {
+        let Some(mut p) = self.pack.take() else { return };
+        self.putting.set(Some(0.0));
+        self.face.refresh();
+        let (to, starts) = (self.post(), self.starts.get());
+        std::thread::spawn(move || {
+            let r = setup::install(&mut p, &setup::home(), true, starts, &|d| to.send(Event::Setup(Some(d), Err(String::new()))));
+            to.send(Event::Setup(None, r.map_err(|e| e.to_string())));
+        });
+    }
+
+    fn event(&self, e: Event) {
+        match e {
+            Event::Engine(job::Told::Clip(r)) => self.heard(r),
+            Event::Engine(job::Told::Part(d, s, l)) => self.part(d, s, l),
+            Event::Engine(job::Told::File(r, whole)) => self.filed(r, whole),
+            Event::Update(u) => self.told(u),
+            Event::Setup(Some(d), _) => {
+                self.putting.set(Some(d));
+                self.face.refresh();
+            }
+            Event::Setup(None, Ok(exe)) => {
+                let _ = std::process::Command::new(exe).spawn();
+                self.quit();
+            }
+            Event::Setup(None, Err(_)) => {
+                self.putting.set(None);
+                *self.pack.borrow_mut() = setup::pack();
+                self.face.say(t("ماعرفتش أثبّته. اتأكد إن فيه مساحة وجرّب تاني.", "It could not be installed. Check there is room and try again."));
+                self.face.refresh();
+            }
+        }
+    }
+}
+
+/// How long, in words a person would use.
+fn long(d: Duration) -> String {
+    let n = d.as_secs().max(1);
+    match n {
+        0..60 => format!("{n} {}", t("ثانية", "s")),
+        60..3600 => format!("{}:{:02} {}", n / 60, n % 60, t("دقيقة", "min")),
+        _ => format!("{}:{:02} {}", n / 3600, n / 60 % 60, t("ساعة", "h")),
+    }
+}
+
+fn copy_w(to: &mut [u16], s: &str) {
+    for (o, c) in to.iter_mut().zip(win::w(s)) {
+        *o = c;
+    }
+}
+
+unsafe extern "system" fn core_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let Some(a) = APP.get() else { return unsafe { DefWindowProcW(h, m, w, l) } };
+    match m {
+        EVENT => a.event(*unsafe { Box::from_raw(l as *mut Event) }),
+        QUIT => a.quit(),
+        SHOW => a.face.open(),
+        WM_INPUT => {
+            if let Some(r) = keys::raw(l) {
+                a.raw(r);
+            }
+            return unsafe { DefWindowProcW(h, m, w, l) };
+        }
+        WM_HOTKEY if !a.held.get() => a.down(false),
+        WM_TIMER => match w {
+            HOLD => a.hold(),
+            TAIL => a.write(),
+            PASTE => a.paste(),
+            WATCH => {
+                if a.sure.get() && !a.ending.get() && (!win::down(a.trigger.get().vk()) || a.since.get().elapsed() > Duration::from_secs(300)) {
+                    a.held.set(false);
+                    a.let_go();
+                }
+            }
+            WEEK => {
+                a.timer(WEEK, 6 * 3_600_000);
+                if kept::looks() && update::a_week_has_passed() {
+                    a.update(false);
+                }
+            }
+            _ => {}
+        },
+        TRAY => match l as u32 {
+            WM_LBUTTONUP => a.face.open(),
+            WM_RBUTTONUP => a.menu(),
+            NIN_BALLOONUSERCLICK => {
+                a.face.open();
+                a.face.settings();
+            }
+            _ => {}
+        },
+        WM_COPYDATA => {
+            let c = unsafe { &*(l as *const COPYDATASTRUCT) };
+            if c.dwData == 1 && !c.lpData.is_null() {
+                let s = win::from_w(unsafe { std::slice::from_raw_parts(c.lpData as *const u16, c.cbData as usize / 2) });
+                unsafe { PostMessageW(h, SHOW, 0, 0) };
+                a.add(s.lines().map(PathBuf::from).collect());
+            }
+            return 1;
+        }
+        WM_ENDSESSION if w != 0 => a.tray_note(NIM_DELETE, |_| {}),
+        _ if m == a.arrived.get() && a.tray.get() => a.put_tray(),
+        _ => return unsafe { DefWindowProcW(h, m, w, l) },
+    }
+    0
+}
