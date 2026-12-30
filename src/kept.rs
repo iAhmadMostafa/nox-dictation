@@ -16,6 +16,33 @@ pub fn set_lang(l: Option<Lang>) {
     win::write(KEY, "Lang", l.map_or("auto", |l| l.it().code));
 }
 
+/// The language that is written when somebody wants another than the one that was said.
+pub fn target() -> Lang {
+    win::read(KEY, "To").and_then(|c| Lang::of(&c)).unwrap_or(tongues::ENGLISH)
+}
+
+pub fn set_target(l: Lang) {
+    win::write(KEY, "To", l.it().code);
+}
+
+/// Which of the two the window was left on: `true`, the translation.
+pub fn turning() -> bool {
+    win::read(KEY, "Page").as_deref() == Some("turn")
+}
+
+pub fn set_turning(on: bool) {
+    win::write(KEY, "Page", if on { "turn" } else { "say" });
+}
+
+/// The card with the keys was shown once.
+pub fn seen() -> bool {
+    win::read_number(KEY, "Seen") == Some(1)
+}
+
+pub fn set_seen() {
+    win::write_number(KEY, "Seen", 1);
+}
+
 /// «My words», as they were typed.
 pub fn words() -> String {
     win::read(KEY, "Words").unwrap_or_default()

@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::{Arc, atomic::Ordering::Relaxed, mpsc::Sender};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::*,
@@ -33,9 +33,10 @@ const TAIL: usize = 3;
 const PASTE: usize = 4;
 const WEEK: usize = 5;
 const NOTE: usize = 6;
+const TYPED: usize = 7;
 /// Reads from the left up to here. Taken out of what is copied or saved.
 pub const MARK: char = '\u{200E}';
-/// The translation, where packs of languages are counted.
+/// The files of the translation, where packs of languages are counted.
 pub const TURN: usize = usize::MAX;
 
 pub enum Event {
@@ -71,48 +72,25 @@ pub struct Paper {
     pub lang: Lang,
     /// With their times, for subtitles; of one recording only.
     pub lines: Vec<Line>,
-    /// Said into the window, not read from a file: it can be gone on with.
+    /// Being said into the window now, not read from a file.
     pub voice: bool,
-    /// The same in English; what it was made from; whether it is what is shown; and how far it is while it is being made.
+    /// The same in the other language, and how far it is while it is being made.
     pub other: String,
-    from: String,
-    pub side: bool,
     pub turning: Option<f32>,
+    /// Which text the translation was last asked for.
+    id: u32,
     began: Instant,
 }
 
 impl Paper {
-    /// What is on the page now.
-    pub fn shown(&self) -> &str {
-        if self.side { &self.other } else { &self.text }
-    }
-
-    /// Somebody mended the words by hand.
-    pub fn mended(&mut self, s: String) {
-        if self.side {
-            self.other = s;
-        } else {
-            self.text = s;
-        }
-    }
-
+    /// Which way it reads: as its first letter does.
     pub fn rtl(&self) -> bool {
-        !self.side && if self.voice { if self.text.is_empty() { crate::words::arabic() } else { self.arabic() } } else { self.lang.it().rtl }
+        rtl(&self.text)
     }
+}
 
-    /// Is there Arabic in it, that could be had in English?
-    pub fn arabic(&self) -> bool {
-        self.text.chars().any(|c| ('\u{0621}'..='\u{064A}').contains(&c))
-    }
-
-    fn clear(&mut self, voice: bool) {
-        self.before.clear();
-        self.text.clear();
-        self.other.clear();
-        self.from.clear();
-        self.lines.clear();
-        (self.side, self.turning, self.voice) = (false, None, voice);
-    }
+fn rtl(s: &str) -> bool {
+    s.chars().find(|c| c.is_alphabetic()).map_or_else(crate::words::arabic, |c| ('\u{0590}'..='\u{08FF}').contains(&c))
 }
 
 #[derive(Clone, PartialEq)]
@@ -153,8 +131,8 @@ pub struct App {
     free: Cell<bool>,
     /// And what it hears goes on the page of the window, not to another program.
     noting: Cell<bool>,
-    /// The window's own choice: what is said into it is wanted in English.
-    pub wants: Cell<bool>,
+    /// The window's two uses: `true`, the translation.
+    pub mode: Cell<bool>,
     /// The other key is held: what is said is wanted in English.
     turning: Cell<bool>,
     wanted: Cell<bool>,
@@ -165,6 +143,8 @@ pub struct App {
     since: Cell<Instant>,
     tries: Cell<u32>,
     /// What was said since the program began, newest first. In memory only.
+    /// What was said into the window since it began to listen.
+    heard_now: RefCell<String>,
     pub said: RefCell<VecDeque<(String, String)>>,
     pub paper: RefCell<Paper>,
     pub news: RefCell<News>,
@@ -243,7 +223,7 @@ pub fn run(s: Start) {
         ending: Cell::new(false),
         free: Cell::new(false),
         noting: Cell::new(false),
-        wants: Cell::new(false),
+        mode: Cell::new(kept::turning()),
         turning: Cell::new(false),
         wanted: Cell::new(false),
         unsure: Cell::new(false),
@@ -251,8 +231,9 @@ pub fn run(s: Start) {
         tapped: Cell::new(None),
         since: Cell::new(Instant::now()),
         tries: Cell::new(0),
+        heard_now: RefCell::default(),
         said: RefCell::default(),
-        paper: RefCell::new(Paper { queue: VecDeque::new(), name: String::new(), before: String::new(), text: String::new(), done: 0.0, note: String::new(), busy: false, lang: ARABIC, lines: Vec::new(), voice: false, other: String::new(), from: String::new(), side: false, turning: None, began: Instant::now() }),
+        paper: RefCell::new(Paper { queue: VecDeque::new(), name: String::new(), before: String::new(), text: String::new(), done: 0.0, note: String::new(), busy: false, lang: ARABIC, lines: Vec::new(), voice: false, other: String::new(), turning: None, id: 0, began: Instant::now() }),
         news: RefCell::new(News::Quiet),
         tray: Cell::new(false),
         arrived: Cell::new(unsafe { RegisterWindowMessageW(win::w("TaskbarCreated").as_ptr()) }),
@@ -468,12 +449,12 @@ impl App {
 
     /// Hears until the key is touched again, or until nobody has spoken for a while; each sentence is written as it ends.
     fn begin_free(&self, note: bool) {
-        let turn = note && self.paper.borrow().side;
+        let to = (note && self.translates()).then(kept::target);
         self.noting.set(note);
         self.target.set(win::front());
-        let _ = self.engine.send(Ask::Wake(turn));
+        let _ = self.engine.send(Ask::Wake(to));
         // Somebody thinking over a note is quiet for longer.
-        let _ = self.engine.send(Ask::Free { lang: kept::lang(), turn, patience: if note { 60 } else { 8 } });
+        let _ = self.engine.send(Ask::Free { lang: kept::lang(), to, patience: if note { 60 } else { 8 } });
         let to = self.engine.clone();
         *self.mic.borrow_mut() = Some(Mic::open(self.test.clone(), Some(Box::new(move |p| drop(to.send(Ask::More(p)))))));
         self.free.set(true);
@@ -481,26 +462,27 @@ impl App {
         self.timer(HOLD, 30);
     }
 
-    /// Records into the window. `more`: goes on with what is on the page.
-    pub fn record(&self, more: bool) {
+    /// The window is on the translation, and its files are here.
+    pub fn translates(&self) -> bool {
+        self.mode.get() && turn::here(kept::lang(), kept::target())
+    }
+
+    /// Records into the window, after what is there already.
+    pub fn record(&self) {
         if self.free.get() || self.mic.borrow().is_some() || self.paper.borrow().busy {
-            return self.face.paper();
+            return;
         }
         {
             let mut p = self.paper.borrow_mut();
-            if !more {
-                p.clear(true);
-                p.name = t("ملاحظة صوتية", "Voice note").into();
-                p.side = self.wants.get() && turn::here(&tongues::folder());
-            }
-            p.busy = true;
-            p.turning = None;
+            (p.busy, p.voice, p.turning) = (true, true, None);
+            p.lines.clear();
             p.began = Instant::now();
             p.note = t("يجري تشغيل الميكروفون…", "Starting the microphone…").into();
+            *self.heard_now.borrow_mut() = String::new();
         }
         self.begin_free(true);
         self.timer(NOTE, 500);
-        self.face.paper();
+        self.face.refresh();
     }
 
     pub fn recording(&self) -> bool {
@@ -509,9 +491,10 @@ impl App {
 
     /// Enough was said into the window.
     pub fn enough(&self) {
+        let was = self.free.get();
         self.free_over();
-        if self.noting.get() {
-            self.paper.borrow_mut().note = t("يجري كتابة آخر جملة…", "Writing the last sentence…").into();
+        if was && self.noting.get() {
+            self.paper.borrow_mut().note = t("يجري إكمال النص…", "Finishing…").into();
             self.face.refresh();
         }
     }
@@ -521,18 +504,12 @@ impl App {
         if !self.noting.replace(false) {
             return;
         }
-        let words = {
+        let words = self.heard_now.take();
+        {
             let mut p = self.paper.borrow_mut();
-            p.busy = false;
-            // English beside every sentence was made as they came.
-            if p.other.is_empty() {
-                p.side = false;
-            } else if p.side {
-                p.from = p.text.clone();
-            }
-            p.note = if p.text.is_empty() { t("لم يُسمع أي كلام. أعد التسجيل وتحدّث بالقرب من الميكروفون.", "No speech was heard. Record again, closer to the microphone.") } else { t("اكتمل التسجيل. يمكن تعديل النص قبل نسخه.", "Done. You can edit the text before you copy it.") }.into();
-            p.shown().replace(MARK, "")
-        };
+            (p.busy, p.voice) = (false, false);
+            p.note = if words.is_empty() { t("لم يُسمع أي كلام. تحدّث بالقرب من الميكروفون.", "No speech was heard. Move closer to the microphone.") } else { "" }.into();
+        }
         if !words.is_empty() {
             self.remember(words);
         }
@@ -550,40 +527,86 @@ impl App {
         said.truncate(5);
     }
 
-    /// The page in English, or as it was.
-    pub fn turn(&self, english: bool) {
+    /// Nothing on the page.
+    pub fn wipe(&self) {
         let mut p = self.paper.borrow_mut();
-        if p.busy || p.turning.is_some() {
-            return;
-        }
-        if !english {
-            p.side = false;
-        } else if !p.other.is_empty() && p.from == p.text {
-            p.side = true;
-        } else if !turn::here(&tongues::folder()) {
-            drop(p);
-            return self.bring(TURN);
-        } else {
-            (p.side, p.turning, p.from) = (true, Some(0.0), p.text.clone());
+        if !p.busy {
+            p.text.clear();
             p.other.clear();
-            p.note = t("يجري الترجمة…", "Translating…").into();
-            let _ = self.engine.send(Ask::Turn(p.text.replace(MARK, "")));
+            p.lines.clear();
+            p.note.clear();
+            p.turning = None;
+            p.id = turn::LAST.fetch_add(1, Relaxed) + 1;
         }
     }
 
-    fn turned(&self, r: Result<(f32, String), String>) {
+    /// The page in the other language, when that is what the window is on. An older asking is given up.
+    pub fn turn(&self) {
+        let ready = self.translates();
         let mut p = self.paper.borrow_mut();
-        if p.turning.is_none() {
+        if p.busy {
+            return;
+        }
+        p.id = turn::LAST.fetch_add(1, Relaxed) + 1;
+        if !ready || !p.text.chars().any(char::is_alphanumeric) {
+            p.other.clear();
+            p.turning = None;
+            return;
+        }
+        p.turning = Some(0.0);
+        let _ = self.engine.send(Ask::Turn { id: p.id, text: p.text.replace(MARK, ""), from: kept::lang(), to: kept::target() });
+    }
+
+    /// Somebody typed: a moment after the last letter it is translated.
+    pub fn typed(&self) {
+        if self.mode.get() {
+            self.timer(TYPED, 600);
+        }
+    }
+
+    /// The other of the two uses.
+    pub fn switch(&self, to: bool) {
+        self.mode.set(to);
+        kept::set_turning(to);
+        self.turn();
+    }
+
+    /// The two languages change places, and so do the texts. When the first was not chosen, it is what was said last.
+    pub fn swap(&self) {
+        let (from, to) = (kept::lang(), kept::target());
+        let mut p = self.paper.borrow_mut();
+        if p.busy {
+            return;
+        }
+        let was = from.unwrap_or_else(|| if p.text.trim().is_empty() { if to == ARABIC { tongues::ENGLISH } else { ARABIC } } else { turn::guess(&p.text) });
+        // Said in the language it was wanted in: the other of the two that are spoken here takes its place, and the text stays.
+        let same = was == to || !turn::all().any(|l| l == was);
+        let was = if !same { was } else if to == ARABIC { tongues::ENGLISH } else { ARABIC };
+        kept::set_target(was);
+        // What cannot be heard on this computer is left to be told by itself.
+        if from.is_some() {
+            kept::set_lang(tongues::ready().contains(&to).then_some(to));
+        }
+        if !p.other.is_empty() && !same {
+            p.text = std::mem::take(&mut p.other);
+        }
+        drop(p);
+        self.anew();
+        self.turn();
+    }
+
+    fn turned(&self, id: u32, r: Option<(f32, String)>) {
+        let mut p = self.paper.borrow_mut();
+        if p.id != id {
             return;
         }
         match r {
-            Ok((d, s)) => {
+            Some((d, s)) => {
                 p.other = s;
                 p.turning = (d < 1.0).then_some(d);
-                p.note = if d < 1.0 { format!("{} {}%", t("يجري الترجمة…", "Translating…"), (d * 100.0) as u32) } else { t("الترجمة آلية وقد تخطئ. راجعها قبل استخدامها.", "Machine translation can be wrong. Read it before you use it.").into() };
             }
-            Err(_) => {
-                (p.turning, p.side) = (None, false);
+            None => {
+                p.turning = None;
                 p.note = t("تعذّرت الترجمة. أعد المحاولة.", "Could not translate. Try again.").into();
             }
         }
@@ -654,12 +677,12 @@ impl App {
             return;
         }
         if self.mic.borrow().is_none() {
-            if self.turning.get() && !turn::here(&tongues::folder()) {
+            if self.turning.get() && !turn::here(kept::lang(), kept::target()) {
                 self.spoil();
-                self.notice.say(t("لم تُنزَّل ملفات الترجمة بعد. افتح Nox Dictation لتنزيلها.", "Translation is not downloaded yet. Open Nox Dictation to get it."), 3600);
+                self.notice.say(t("ملفات الترجمة غير متوفرة. نزّلها من صفحة «ترجمة».", "Translation files are missing. Get them on the Translate page."), 3600);
                 return;
             }
-            let _ = self.engine.send(Ask::Wake(self.turning.get()));
+            let _ = self.engine.send(Ask::Wake(self.turning.get().then(kept::target)));
             *self.mic.borrow_mut() = Some(Mic::open(self.test.clone(), None));
         }
         if ms < 340 {
@@ -718,7 +741,7 @@ impl App {
             return;
         }
         self.ball.set(State::Think);
-        let _ = self.engine.send(Ask::Clip(pcm, kept::lang(), self.wanted.get()));
+        let _ = self.engine.send(Ask::Clip(pcm, kept::lang(), self.wanted.get().then(kept::target)));
     }
 
     // ---- The words ----
@@ -797,10 +820,14 @@ impl App {
         if p.busy || p.queue.is_empty() {
             return;
         }
-        p.clear(false);
+        p.text.clear();
+        p.other.clear();
+        p.before.clear();
+        p.lines.clear();
+        p.voice = false;
         drop(p);
         self.next();
-        self.face.paper();
+        self.face.main();
     }
 
     fn next(&self) {
@@ -833,12 +860,17 @@ impl App {
         }
         self.coming.set(Some((pack, 0.0)));
         self.face.say("");
-        let to = self.post();
+        let (to, from, target) = (self.post(), kept::lang(), kept::target());
         std::thread::spawn(move || {
             let tell = |d: f32| to.send(Event::Tongue(pack, Ok(d.min(0.99))));
-            let r = if pack == TURN { turn::bring(tell) } else { tongues::bring(pack, tell) };
+            let r = if pack == TURN { turn::bring(from, target, tell) } else { tongues::bring(pack, tell) };
             to.send(Event::Tongue(pack, r.map(|_| 1.0)));
         });
+    }
+
+    /// Where the orb stands while somebody speaks into the window; `None`, at the foot of the screen.
+    pub fn place_ball(&self, at: Option<(i32, i32)>) {
+        self.ball.place(at);
     }
 
     pub fn stop_paper(&self) {
@@ -887,6 +919,7 @@ impl App {
         };
         drop(p);
         self.next();
+        self.turn();
         self.face.refresh();
     }
 
@@ -987,7 +1020,7 @@ impl App {
                 4 => self.quit(),
                 5 => {
                     self.face.open();
-                    self.record(false);
+                    self.record();
                 }
                 _ => {}
             }
@@ -1013,30 +1046,19 @@ impl App {
                 self.unsure.set(r.as_ref().is_ok_and(|r| !r.1));
                 self.heard(r.map(|r| r.0), false);
             }
-            Event::Engine(job::Told::Said(s, english)) if self.noting.get() => {
+            Event::Engine(job::Told::Said(s, other)) if self.noting.get() => {
                 {
                     let mut p = self.paper.borrow_mut();
-                    let p = &mut *p;
-                    for (to, s) in [(&mut p.text, Some(&s)), (&mut p.other, p.side.then(|| english.as_ref().unwrap_or(&s)))] {
-                        if let Some(s) = s {
-                            if !to.is_empty() && !to.ends_with(char::is_whitespace) {
-                                // Another script begins on a line of its own: in one line their full stops stand on the wrong side.
-                                let last = to.chars().rev().find(|c| c.is_alphabetic());
-                                let first = s.chars().find(|c| c.is_alphabetic());
-                                to.push_str(if last.zip(first).is_some_and(|(a, b)| a.is_ascii() != b.is_ascii()) { "\r\n" } else { " " });
-                            }
-                            to.push_str(s);
-                            // English among Arabic: this mark, which nobody sees, keeps its full stop at its end.
-                            if s.is_ascii() && to.chars().any(|c| ('\u{0621}'..='\u{064A}').contains(&c)) {
-                                to.push(MARK);
-                            }
-                        }
+                    join(&mut p.text, &s);
+                    if let Some(o) = other {
+                        join(&mut p.other, &o);
                     }
+                    join(&mut self.heard_now.borrow_mut(), &s);
                 }
                 self.face.refresh();
             }
             Event::Engine(job::Told::Said(s, _)) => self.heard(Ok(s), true),
-            Event::Engine(job::Told::Turned(r)) => self.turned(r),
+            Event::Engine(job::Told::Turned(id, r)) => self.turned(id, r),
             Event::Engine(job::Told::Over) => {
                 // By itself, after a silence; or after the last words.
                 if self.free.replace(false) {
@@ -1055,8 +1077,8 @@ impl App {
                     Ok(d) if d < 1.0 => self.coming.set(Some((p, d))),
                     Ok(_) => {
                         self.anew();
-                        if p == TURN && self.face.waits() {
-                            self.wants.set(true);
+                        if p == TURN {
+                            self.turn();
                         }
                     }
                     Err(update::Why::Damaged) => self.face.say(t("لم يكتمل التنزيل. أعد المحاولة.", "The download did not finish. Try again.")),
@@ -1095,6 +1117,19 @@ fn long(d: Duration) -> String {
     }
 }
 
+/// What was said goes after what is there.
+fn join(to: &mut String, s: &str) {
+    if !to.is_empty() && !to.ends_with(char::is_whitespace) {
+        // Another script begins on a line of its own: in one line their full stops stand on the wrong side.
+        to.push_str(if rtl(s) != rtl(&to.chars().rev().find(|c| c.is_alphabetic()).unwrap_or('a').to_string()) { "\r\n" } else { " " });
+    }
+    to.push_str(s);
+    // English among Arabic: this mark, which nobody sees, keeps its full stop at its end.
+    if rtl(to) && !rtl(s) {
+        to.push(MARK);
+    }
+}
+
 fn copy_w(to: &mut [u16], s: &str) {
     for (o, c) in to.iter_mut().zip(win::w(s)) {
         *o = c;
@@ -1123,6 +1158,11 @@ unsafe extern "system" fn core_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             HOLD => a.hold(),
             TAIL => a.write(),
             PASTE => a.paste(),
+            TYPED => {
+                a.stop(TYPED);
+                a.turn();
+                a.face.refresh();
+            }
             NOTE => {
                 if a.noting.get() && a.free.get() && a.shown.get() {
                     {

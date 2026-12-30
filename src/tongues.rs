@@ -195,16 +195,14 @@ pub fn ready() -> Vec<Lang> {
 /// Brings one, checks it, and lays it beside the others.
 pub fn bring(pack: usize, tell: impl Fn(f32)) -> Result<(), Why> {
     let p = &PACKS[pack];
-    let (mut b, mut told) = (Vec::with_capacity(p.size as usize), 0);
-    update::get("huggingface.co", &format!("{FROM}{}.tzf.gz", p.file), p.size, |c| {
-        b.extend_from_slice(c);
-        if b.len() - told > p.size as usize / 100 {
-            told = b.len();
-            tell(told as f32 / p.size as f32);
+    let mut told = 0;
+    let b = update::fetch("huggingface.co", &format!("{FROM}{}.tzf.gz", p.file), p.size, |got| {
+        if got - told > p.size / 100 {
+            told = got;
+            tell(got as f32 / p.size as f32);
         }
-        true
     })?;
-    if b.len() as u64 != p.size || sha256(&b) != p.sha256 {
+    if sha256(&b) != p.sha256 {
         return Err(Why::Damaged);
     }
     let whole = setup::gunzip(&b).map_err(|_| Why::Damaged)?;

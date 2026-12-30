@@ -27,7 +27,7 @@ fn main() {
             } else {
                 let mut pcm: Vec<i16> = sound(f).unwrap().iter().map(|v| (v * 32767.0) as i16).collect();
                 pcm.extend(vec![3; 16_000 * 9]);
-                ask.send(Ask::Free { lang: None, turn: false, patience: 8 }).unwrap();
+                ask.send(Ask::Free { lang: None, to: None, patience: 8 }).unwrap();
                 pcm.chunks(800).for_each(|p| ask.send(Ask::More(p.to_vec())).unwrap());
             }
             for x in &told {

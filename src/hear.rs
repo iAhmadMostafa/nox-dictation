@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::kept;
 use crate::mine::{LEAN, Mine};
 use crate::tongues::{self, ARABIC, ENGLISH, Lang, PACKS};
-use crate::turn::{self, Turner};
+use crate::turn::Turner;
 use tinyasr::{Models, Transcription, lid};
 
 /// Five seconds, the step a recording is read in.
@@ -69,11 +69,11 @@ impl Engine {
     }
 
     /// Everything that will be wanted, side by side: read one after another from a slow disk, the first words waited.
-    pub fn wake(&self, turn: bool) {
+    pub fn wake(&self, turn: Option<Lang>) {
         std::thread::scope(|s| {
-            let t = (turn && self.turner.get().is_none()).then(|| {
+            let t = (turn.is_some() && self.turner.get().is_none()).then(|| {
                 let dir = self.dir.clone();
-                s.spawn(move || turn::here(&dir).then(|| Turner::load(&dir, threads())).flatten())
+                s.spawn(move || Turner::load(&dir, threads()))
             });
             let _ = self.load(ARABIC);
             self.which();
@@ -81,11 +81,14 @@ impl Engine {
                 let _ = self.turner.set(t.join().ok().flatten());
             }
         });
+        if let Some((t, to)) = self.turner.get().and_then(Option::as_ref).zip(turn).filter(|t| t.1 != ARABIC) {
+            t.pair(ARABIC, to);
+        }
     }
 
     /// What turns Arabic into English; nothing when it was never brought.
     pub fn turner(&self) -> Option<&Turner> {
-        self.turner.get_or_init(|| turn::here(&self.dir).then(|| Turner::load(&self.dir, threads())).flatten()).as_ref()
+        self.turner.get_or_init(|| Turner::load(&self.dir, threads())).as_ref()
     }
 
     /// Where somebody speaks in it: from, to.

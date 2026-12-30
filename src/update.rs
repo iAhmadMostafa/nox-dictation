@@ -2,7 +2,7 @@
 //! asks of the network.
 
 use crate::win::{self, w};
-use std::{io::Write, path::PathBuf, ptr::{null, null_mut}};
+use std::{path::PathBuf, ptr::{null, null_mut}};
 use windows_sys::Win32::{Networking::WinHttp::*, Security::Cryptography::*};
 
 pub const PAGE: &str = "https://github.com/iAhmadMostafa/nox-dictation";
@@ -66,18 +66,45 @@ impl Drop for H {
     }
 }
 
-pub fn get(host: &str, path: &str, most: u64, mut take: impl FnMut(&[u8]) -> bool) -> Result<(), Why> {
+/// A whole file of a known size. A line that breaks is taken up again from where it was: here lines break often.
+pub fn fetch(host: &str, path: &str, size: u64, mut tell: impl FnMut(u64)) -> Result<Vec<u8>, Why> {
+    let mut b: Vec<u8> = Vec::with_capacity(size as usize);
+    let mut idle = 0;
+    loop {
+        let had = b.len() as u64;
+        let r = get(host, path, had, size - had, |c| {
+            b.extend_from_slice(c);
+            tell(b.len() as u64);
+            true
+        });
+        if b.len() as u64 == size {
+            return Ok(b);
+        }
+        // Nothing came five times one after another: then there is truly no line.
+        idle = if b.len() as u64 > had { 0 } else { idle + 1 };
+        if idle >= 5 || matches!(r, Err(Why::Busy)) {
+            return Err(r.err().unwrap_or(Why::Net));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400 << idle));
+    }
+}
+
+/// `from`: the first byte that is wanted.
+fn get(host: &str, path: &str, from: u64, most: u64, mut take: impl FnMut(&[u8]) -> bool) -> Result<(), Why> {
     unsafe {
         let s = H(WinHttpOpen(w("NoxDictation").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
         let c = H(WinHttpConnect(s.0, w(host).as_ptr(), 443, 0));
         let r = H(WinHttpOpenRequest(c.0, w("GET").as_ptr(), w(path).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE));
-        if r.0.is_null() || WinHttpSendRequest(r.0, null(), 0, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(r.0, null_mut()) == 0 {
+        let range = w(&format!("Range: bytes={from}-"));
+        let (head, n) = if from > 0 { (range.as_ptr(), range.len() as u32 - 1) } else { (null(), 0) };
+        if r.0.is_null() || WinHttpSendRequest(r.0, head, n, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(r.0, null_mut()) == 0 {
             return Err(Why::Net);
         }
         let (mut code, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), &mut code as *mut u32 as _, &mut n, null_mut());
         match code {
-            200 => {}
+            200 if from == 0 => {}
+            206 if from > 0 => {}
             403 | 429 => return Err(Why::Busy),
             _ => return Err(Why::Net),
         }
@@ -96,6 +123,20 @@ pub fn get(host: &str, path: &str, most: u64, mut take: impl FnMut(&[u8]) -> boo
             }
         }
     }
+}
+
+/// What git calls a file with this in it.
+pub fn git_hash(b: &[u8]) -> String {
+    let (mut h, mut o) = (null_mut(), [0u8; 20]);
+    unsafe {
+        BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &mut h, null_mut(), 0, null(), 0, 0);
+        for p in [format!("blob {}\0", b.len()).as_bytes(), b] {
+            BCryptHashData(h, p.as_ptr(), p.len() as u32, 0);
+        }
+        BCryptFinishHash(h, o.as_mut_ptr(), 20, 0);
+        BCryptDestroyHash(h);
+    }
+    o.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub struct Sha256(BCRYPT_HASH_HANDLE);
@@ -138,7 +179,7 @@ pub fn sha256(b: &[u8]) -> String {
 pub fn look(bring: bool, tell: impl Fn(Told)) {
     tell((|| -> Result<Told, Why> {
         let mut json = Vec::new();
-        get("api.github.com", LATEST, 1 << 20, |b| {
+        get("api.github.com", LATEST, 0, 1 << 20, |b| {
             json.extend_from_slice(b);
             true
         })?;
@@ -152,18 +193,14 @@ pub fn look(bring: bool, tell: impl Fn(Told)) {
         let dir = std::env::temp_dir().join(format!("nox-dictation-{}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|_| Why::Damaged)?;
         let to = dir.join(SETUP);
-        let (mut f, mut h, mut n, mut told) = (std::fs::File::create(&to).map_err(|_| Why::Damaged)?, Sha256::default(), 0u64, 0u64);
-        let got = get("github.com", &r.path, r.size, |b| {
-            n += b.len() as u64;
-            h.add(b);
+        let mut told = 0;
+        let got = fetch("github.com", &r.path, r.size, |n| {
             if n - told > r.size / 100 {
                 told = n;
                 tell(Told::Part(n as f32 / r.size as f32));
             }
-            f.write_all(b).is_ok()
         });
-        drop(f);
-        if got.is_ok() && n == r.size && h.end() == r.sha256 {
+        if got.as_ref().is_ok_and(|b| sha256(b) == r.sha256 && std::fs::write(&to, b).is_ok()) {
             return Ok(Told::Ready(to));
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -223,5 +260,6 @@ mod tests {
     #[test]
     fn hashes() {
         assert_eq!(sha256(b"abc"), HASH);
+        assert_eq!(git_hash(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
     }
 }

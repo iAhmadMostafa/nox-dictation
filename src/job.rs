@@ -3,22 +3,22 @@
 
 use crate::hear::{BIT, Engine, Line};
 use crate::sound::Sound;
-use crate::tongues::{ARABIC, Lang};
+use crate::tongues::Lang;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 pub enum Ask {
-    /// Somebody begins to speak; `true`: to have it in English.
-    Wake(bool),
-    /// With `true`, Arabic is written in English.
-    Clip(Vec<i16>, Option<Lang>, bool),
+    /// Somebody begins to speak; perhaps to have it in another language.
+    Wake(Option<Lang>),
+    /// What was said, in which language if that was chosen, and in which it is wanted if not in its own.
+    Clip(Vec<i16>, Option<Lang>, Option<Lang>),
     /// Hands free: from here on the microphone's sound comes piece by piece, and each sentence goes out as it is finished.
-    /// `turn`: in English too. `patience`: after so many quiet seconds it ends by itself.
-    Free { lang: Option<Lang>, turn: bool, patience: usize },
+    /// `to`: in that language too. `patience`: after so many quiet seconds it ends by itself.
+    Free { lang: Option<Lang>, to: Option<Lang>, patience: usize },
     More(Vec<i16>),
-    /// Arabic that is already written, to be written in English.
-    Turn(String),
+    /// A text that is already written, to be had in another language. Its number: an older one is given up.
+    Turn { id: u32, text: String, from: Option<Lang>, to: Lang },
     /// Hands free is over; what was said last is still to be written.
     Enough,
     File(PathBuf, Option<Lang>),
@@ -34,10 +34,10 @@ pub type Written = (String, Vec<Line>, Lang, f64, Duration);
 pub enum Told {
     /// With `false`, an hour that was said is not in the translation.
     Clip(Result<(String, bool), String>),
-    /// One sentence of hands free, and the same in English when that was asked for.
+    /// One sentence of hands free, and the same in the other language when that was asked for.
     Said(String, Option<String>),
-    /// How much of a text is in English, and the English so far; or that it cannot be done.
-    Turned(Result<(f32, String), String>),
+    /// Of which text, how much of it is done, and what there is so far; or that it cannot be done.
+    Turned(u32, Option<(f32, String)>),
     /// Hands free has ended: it was asked to, or nobody spoke for a while.
     Over,
     /// How much is done, 0 to 1, and the words so far.
@@ -80,11 +80,11 @@ fn said(e: &Engine, free: &mut Option<Free>, a: Ask, tell: &dyn Fn(Told)) {
             e.wake(turn);
         }
         Ask::Clip(pcm, l, turn) => tell(Told::Clip(e.clip(&floats(&pcm), l).and_then(|parts| written(e, &parts, turn)))),
-        Ask::Free { lang, turn, patience } => *free = Some(Free { lang, turn, patience: patience * SECOND, pcm: Vec::new(), looked: 0, still: 0 }),
-        Ask::Turn(s) => match e.turner() {
-            Some(t) => tell(Told::Turned(Ok((1.0, t.turn_by_part(&s, &|d, s| tell(Told::Turned(Ok((d, s.into()))))))))),
-            None => tell(Told::Turned(Err("no translation".into()))),
-        },
+        Ask::Free { lang, to, patience } => *free = Some(Free { lang, to, patience: patience * SECOND, pcm: Vec::new(), looked: 0, still: 0 }),
+        Ask::Turn { id, text, from, to } => {
+            let r = e.turner().and_then(|t| t.turn_by_part(id, &text, from, to, &|d, s| tell(Told::Turned(id, Some((d, s.into()))))));
+            tell(Told::Turned(id, r.map(|s| (1.0, s))));
+        }
         Ask::More(pcm) => {
             if let Some(f) = free {
                 f.pcm.extend(floats(&pcm));
@@ -104,13 +104,13 @@ fn said(e: &Engine, free: &mut Option<Free>, a: Ask, tell: &dyn Fn(Told)) {
     }
 }
 
-/// What was said, one stretch after another; with `turn`, the Arabic of it in English and the rest as it was. And whether every
+/// What was said, one stretch after another; all of it in the language `to` when there is one. And whether every
 /// hour is still there.
-fn written(e: &Engine, parts: &[(String, Lang)], turn: bool) -> Result<(String, bool), String> {
+fn written(e: &Engine, parts: &[(String, Lang)], to: Option<Lang>) -> Result<(String, bool), String> {
     let (mut out, mut sure) = (Vec::new(), true);
     for (s, l) in parts {
-        if turn && *l == ARABIC {
-            let (s, whole) = e.turner().ok_or("no translation")?.turn(s);
+        if let Some(to) = to {
+            let (s, whole) = e.turner().and_then(|t| t.turn(s, *l, to)).ok_or("no translation")?;
             sure &= whole;
             out.push(s);
         } else {
@@ -127,7 +127,7 @@ fn floats(pcm: &[i16]) -> Vec<f32> {
 /// Hands free: the sound since the last sentence that was written.
 struct Free {
     lang: Option<Lang>,
-    turn: bool,
+    to: Option<Lang>,
     patience: usize,
     pcm: Vec<f32>,
     /// How much of it there was when it was last looked at.
@@ -181,10 +181,10 @@ impl Free {
         self.looked = 0;
         if pcm.len() > SECOND * 3 / 10 && !e.speech(&pcm).is_empty() {
             if let Ok(parts) = e.clip(&pcm, self.lang) {
-                if let Ok((s, _)) = written(e, &parts, false) {
+                if let Ok((s, _)) = written(e, &parts, None) {
                     if !s.is_empty() {
-                        let english = if self.turn { written(e, &parts, true).ok().map(|w| w.0) } else { None };
-                        tell(Told::Said(s, english));
+                        let other = self.to.and_then(|_| written(e, &parts, self.to).ok()).map(|w| w.0);
+                        tell(Told::Said(s, other));
                     }
                 }
             }
