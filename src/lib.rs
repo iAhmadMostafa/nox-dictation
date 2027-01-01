@@ -9,6 +9,7 @@ pub mod kept;
 pub mod keys;
 pub mod mic;
 pub mod mine;
+pub mod mix;
 pub mod ogg;
 pub mod orb;
 pub mod paint;

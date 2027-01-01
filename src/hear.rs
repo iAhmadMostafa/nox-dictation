@@ -4,9 +4,10 @@ use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use crate::kept;
 use crate::mine::{LEAN, Mine};
+use crate::mix;
 use crate::tongues::{self, ARABIC, ENGLISH, Lang, PACKS};
 use crate::turn::Turner;
-use tinyasr::{Models, Transcription, lid};
+use tinyasr::{Models, Transcription, Word, lid};
 
 /// Five seconds, the step a recording is read in.
 pub const BIT: usize = 5 * 16_000;
@@ -22,12 +23,13 @@ pub struct Engine {
     turner: OnceCell<Option<Turner>>,
     apart: Vec<&'static str>,
     mine: Mine,
+    terms: Mine,
 }
 
 impl Engine {
     pub fn new(dir: &Path) -> Engine {
         let models = PACKS.iter().map(|_| OnceCell::new()).collect();
-        Engine { dir: dir.into(), models, which: OnceCell::new(), turner: OnceCell::new(), apart: tongues::told_apart(dir), mine: Mine::read(&kept::words()) }
+        Engine { dir: dir.into(), models, which: OnceCell::new(), turner: OnceCell::new(), apart: tongues::told_apart(dir), mine: Mine::read(&kept::words()), terms: Mine::terms(mix::TERMS) }
     }
 
     /// Each language is loaded the first time it is spoken.
@@ -69,9 +71,21 @@ impl Engine {
         let (ar, en) = (of("ar"), of("en"));
         match other {
             Some((c, sure)) if sure >= 0.5 && sure > ar.max(en) => Lang::of(c).unwrap_or(ARABIC),
-            _ if en >= 2.0 * ar && en >= 0.02 => ENGLISH,
+            // Arabic full of English words sounds like English: then the words tell.
+            _ if en >= 2.0 * ar && en >= 0.02 && !(ar >= 0.01 * en && self.arabic(pcm)) => ENGLISH,
             _ => ARABIC,
         }
+    }
+
+    /// Are the words Arabic, as the Arabic model hears them?
+    fn arabic(&self, pcm: &[f32]) -> bool {
+        let heard = || -> Option<Vec<Word>> {
+            let mut t = Transcription::new(self.load(ARABIC).ok()?, "ar-EG", 4).ok()?;
+            t.push(&pcm[..pcm.len().min(15 * 16_000)]);
+            t.finish();
+            Some(std::iter::from_fn(|| t.next()).flatten().collect())
+        };
+        heard().is_some_and(|w| mix::is_arabic(&w))
     }
 
     /// Everything that will be wanted, side by side: read one after another from a slow disk, the first words waited.
@@ -151,10 +165,34 @@ impl Engine {
         Ok(all)
     }
 
+    /// These words, heard by the English model.
+    fn again(&self, pcm: &[f32], gone: usize, words: &[Word]) -> Option<Vec<Word>> {
+        const BEFORE: usize = 3200;
+        let at = |s: f32| ((s.max(0.0) * 16_000.0) as usize).saturating_sub(gone).min(pcm.len());
+        let (from, to) = (at(words[0].start - 0.1), at(words[words.len() - 1].end + 0.1));
+        let mut cut = vec![0.0; BEFORE];
+        cut.extend_from_slice(&pcm[from..to]);
+        cut.extend([0.0; 4800]);
+        let mut t = Transcription::new(self.load(ENGLISH).ok()?, ENGLISH.it().code, 4).ok()?;
+        t.push(&cut);
+        t.finish();
+        let late = (gone + from) as f32 / 16_000.0 - BEFORE as f32 / 16_000.0;
+        let mut all = Vec::new();
+        while let Some(w) = t.next() {
+            all.extend(w.into_iter().filter(|w| !w.text.trim().is_empty()).map(|w| Word { start: w.start + late, end: w.end + late, ..w }));
+        }
+        if std::env::var_os("NOX_MIX").is_some() {
+            let s = |w: &[Word]| w.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            eprintln!("    [{}] -> [{}]", s(words), s(&all));
+        }
+        Some(all)
+    }
+
     pub fn paper(&self, lang: Lang) -> Result<Paper<'_>, String> {
         let mut t = Transcription::new(self.load(lang)?, if lang == ARABIC { "ar-EG" } else { lang.it().code }, 4)?;
         t.set_context_phrases(&self.mine.expected(lang == ARABIC), LEAN);
-        Ok(Paper { t, mine: &self.mine, text: String::new(), end: 0.0, run: 0, lines: Vec::new() })
+        let other = (lang == ARABIC && tongues::file(&self.dir, ENGLISH.it().pack).exists()).then_some(self);
+        Ok(Paper { t, mine: &self.mine, other, pcm: Vec::new(), gone: 0, text: String::new(), end: 0.0, run: 0, lines: Vec::new() })
     }
 }
 
@@ -185,6 +223,10 @@ pub struct Line {
 pub struct Paper<'m> {
     t: Transcription<'m>,
     mine: &'m Mine,
+    /// Who hears the English inside Arabic, and the sound it is heard in: how much of it was let go, and the rest.
+    other: Option<&'m Engine>,
+    gone: usize,
+    pcm: Vec<f32>,
     text: String,
     end: f32,
     run: usize,
@@ -193,6 +235,9 @@ pub struct Paper<'m> {
 
 impl Paper<'_> {
     pub fn push(&mut self, pcm: &[f32]) {
+        if self.other.is_some() {
+            self.pcm.extend_from_slice(pcm);
+        }
         self.t.push(pcm);
         self.drain();
     }
@@ -225,10 +270,47 @@ impl Paper<'_> {
         (self.text, l)
     }
 
+    /// The same words, with the English among them written as English.
+    fn mixed(&mut self, words: Vec<Word>) -> Vec<Word> {
+        let Some(e) = self.other else { return words };
+        let (mut out, mut at) = (Vec::with_capacity(words.len()), 0);
+        // What is among the terms needs no second hearing.
+        for (from, to) in mix::stretches(&words, |w| e.terms.mend(w) != w) {
+            let these = &words[from..to];
+            let text = these.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            // What somebody asked to be written in one way is written so.
+            if self.mine.mend(&text) != text {
+                continue;
+            }
+            out.extend_from_slice(&words[at..from]);
+            at = to;
+            let first = e.again(&self.pcm, self.gone, these).map_or_else(|| these.to_vec(), |en| mix::joined(these, &en));
+            // What is still strange, alone: beside others the model may have run two words together.
+            for w in first {
+                match (to - from > 1 && mix::strange(&w.text)).then(|| e.again(&self.pcm, self.gone, std::slice::from_ref(&w))).flatten() {
+                    Some(en) => out.extend(mix::joined(&[w], &en)),
+                    None => out.push(w),
+                }
+            }
+        }
+        out.extend_from_slice(&words[at..]);
+        let mine = |w: &str| self.mine.mend(w) != w;
+        let out = mix::rest(e.terms.mend_words(mix::whole(out, mine), self.mine), mine);
+        // What comes next may begin a little before the last word's end.
+        if let Some(w) = out.last() {
+            let n = ((w.end - 1.0).max(0.0) * 16_000.0) as usize;
+            let n = n.saturating_sub(self.gone).min(self.pcm.len());
+            self.pcm.drain(..n);
+            self.gone += n;
+        }
+        out
+    }
+
     /// A new paragraph where the engine asks for one, or where the speaker was silent for more than two seconds after a whole
     /// sentence, or after a long one.
     fn drain(&mut self) {
         while let Some(words) = self.t.next() {
+            let words = self.mixed(words);
             let mut piece = String::new();
             for w in words {
                 let before = if piece.is_empty() { &self.text } else { &piece };

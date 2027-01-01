@@ -9,6 +9,8 @@ const MOST: usize = 200;
 #[derive(Clone, Default, Debug)]
 pub struct Mine {
     words: Vec<Word>,
+    /// Only what is the very same: nobody chose these words.
+    exact: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +61,15 @@ const BEFORE: [&str; 11] = ["", "ال", "وال", "بال", "فال", "كال", 
 
 impl Mine {
     pub fn read(text: &str) -> Mine {
+        Mine::all(&text.lines().filter(|l| !l.trim().is_empty()).take(MOST).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Words that come with the program.
+    pub fn terms(text: &str) -> Mine {
+        Mine { exact: true, ..Mine::all(text) }
+    }
+
+    fn all(text: &str) -> Mine {
         let mut words = Vec::new();
         for l in text.lines() {
             let (heard, written) = l.split_once('=').map_or((l, l), |(a, b)| (a, b));
@@ -68,10 +79,9 @@ impl Mine {
                 words.push(Word { heard: heard.into(), written: written.into(), even: e, parts: heard.split_whitespace().count() });
             }
         }
-        words.truncate(MOST);
         // The longest first: «organic chemistry» before «chemistry».
         words.sort_by_key(|w| std::cmp::Reverse(w.even.len()));
-        Mine { words }
+        Mine { words, exact: false }
     }
 
     /// What the engine is told to expect: Arabic words for its Arabic, Latin ones for the rest.
@@ -80,6 +90,25 @@ impl Mine {
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    /// The same for words that have their times; what `first` has its own writing for is left to it.
+    pub fn mend_words(&self, all: Vec<tinyasr::Word>, first: &Mine) -> Vec<tinyasr::Word> {
+        let mut out: Vec<tinyasr::Word> = Vec::with_capacity(all.len());
+        let (pairs, evens): (Vec<(&str, &str)>, Vec<Vec<char>>) = all.iter().map(|w| (("", w.text.as_str()), even(&w.text))).unzip();
+        let mut i = 0;
+        while i < all.len() {
+            let n = self.at(&pairs, &evens, i).map_or(0, |a| a.0);
+            let text = all[i..i + n].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            if n == 0 || first.mend(&text) != text {
+                out.push(all[i].clone());
+                i += 1;
+            } else {
+                out.push(tinyasr::Word { text: self.mend(&text), end: all[i + n - 1].end, ..all[i].clone() });
+                i += n;
+            }
+        }
+        out
     }
 
     /// The same words, with these written as they were asked for.
@@ -129,8 +158,8 @@ impl Mine {
         let mut best: Option<(usize, (usize, &'static str, &str))> = None;
         for w in &self.words {
             // A long word may be off by a letter in seven; a short one must be the same.
-            let most = w.even.len() / 7;
-            let widths = if most == 0 { w.parts..=w.parts } else { w.parts.saturating_sub(1).max(1)..=w.parts + 1 };
+            let most = if self.exact { 0 } else { w.even.len() / 7 };
+            let widths = if most == 0 && !self.exact || w.parts == 1 && self.exact { w.parts..=w.parts } else { w.parts.saturating_sub(1).max(1)..=w.parts + 1 };
             for n in widths {
                 if i + n > all.len() || all[i + 1..i + n].iter().any(|a| a.0.contains('\n')) {
                     continue;
@@ -143,6 +172,10 @@ impl Mine {
                 for b in BEFORE {
                     let bn = b.chars().count();
                     if !has.iter().copied().take(bn).eq(b.chars()) || has.len() < bn {
+                        continue;
+                    }
+                    // «بديلي» is its own word, not «ب daily».
+                    if self.exact && bn == 1 && crate::mix::known(&has.iter().collect::<String>(), 0) {
                         continue;
                     }
                     let d = apart(&has[bn..], &w.even, most);
