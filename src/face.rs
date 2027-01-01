@@ -326,7 +326,7 @@ impl Face {
         let (page, down) = (self.page.get(), strip());
         match page {
             Some(Page::Home) => self.home(&mut y, h - down),
-            Some(Page::Settings) => self.choices(&mut y, h - down),
+            Some(Page::Settings) => self.choices(&mut y),
             Some(Page::Tongues) => self.tongues(&mut y, h - down),
             Some(Page::Mics) => self.microphones(&mut y, h - down),
             Some(Page::Words) => self.mine(&mut y, h - down),
@@ -532,7 +532,7 @@ impl Face {
         y.text(title, TITLE, b);
     }
 
-    fn choices(&self, y: &mut Lay, h: i32) {
+    fn choices(&self, y: &mut Lay) {
         let (pad, l, a) = (s(32.0), y.l, app());
         self.head(y, t("الإعدادات", "Settings"));
         let inner = y.w - 2 * pad;
@@ -554,10 +554,13 @@ impl Face {
             (SECOND, true, t("مفتاح الترجمة", "Translation key"), turns.as_str(), a.english.get()),
         ] {
             let choosing = a.choosing.get() && a.second.get() == second;
+            // Why the last key was not taken stands under the key it was for.
+            let note = self.note.borrow();
+            let under = if !note.is_empty() && a.second.get() == second { note.as_str() } else { under };
             let word = if choosing { t("إلغاء", "Cancel") } else { t("تغيير", "Change") };
             let (bw, cap) = (y.room(word), key.name());
             let cw = if choosing { 0 } else { wide(&cap, TAG) + s(18.0) };
-            let cy = row(y, &mut top, name, if choosing { t("اضغط المفتاح الجديد الآن", "Press the new key now") } else { under }, bw + cw + s(10.0));
+            let cy = row(y, &mut top, name, if choosing { t("اضغط المفتاح الجديد أو زر الماوس", "Press the new key or mouse button") } else { under }, bw + cw + s(10.0));
             let r = y.at(y.w - pad - bw, cy, bw, s(40.0));
             y.touch(id, if choosing { Kind::Full } else { Kind::Quiet }, word, r, false, l.page).name = format!("{name}: {cap}. {word}");
             if !choosing {
@@ -608,11 +611,6 @@ impl Face {
         if bw > 0 {
             let r = y.at(y.w - pad - bw, cy, bw, s(40.0));
             y.touch(UPDATE, if matches!(news, News::Found(..)) { Kind::Full } else { Kind::Quiet }, word, r, false, l.page);
-        }
-        let note = self.note.borrow();
-        if !note.is_empty() {
-            let b = y.at(pad, (top + s(4.0)).min(h - s(56.0)), inner, s(56.0));
-            y.draw.push(Draw::Text(note.clone(), ACTION, b, l.blue, Side::Start, true));
         }
     }
 

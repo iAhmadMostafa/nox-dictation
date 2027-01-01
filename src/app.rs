@@ -4,7 +4,7 @@ use crate::face::Face;
 use crate::float::{Ball, Card, Does, End, Notice, Pair, Spot};
 use crate::hear::Line;
 use crate::job::{self, Ask};
-use crate::keys::{self, Raw, Shield, Trigger};
+use crate::keys::{self, Buttons, Raw, Shield, Trigger};
 use crate::mic::{self, Mic, Said};
 use crate::orb::State;
 use crate::tongues::{self, ARABIC, Lang};
@@ -119,6 +119,8 @@ pub struct App {
     /// A microphone that is only being tried, and since when.
     pub trying: RefCell<Option<(Mic, Instant)>>,
     shield: RefCell<Option<Shield>>,
+    /// Follows the mouse, when one of its buttons is the key, or while a key is chosen.
+    buttons: RefCell<Option<Buttons>>,
     pub trigger: Cell<Trigger>,
     /// The key that writes Arabic in English.
     pub english: Cell<Trigger>,
@@ -225,6 +227,7 @@ pub fn run(s: Start) {
         engine: job::start(tongues::folder(), move |t| post.send(Event::Engine(t))),
         test,
         mic: RefCell::new(None),
+        buttons: RefCell::new(None),
         shield: RefCell::new(None),
         trigger: Cell::new(kept::trigger()),
         english: Cell::new(kept::english()),
@@ -264,6 +267,7 @@ pub fn run(s: Start) {
     } else {
         keys::listen(core, false, true);
         a.ask_key(true);
+        a.follow_mouse();
         a.put_tray();
         unsafe { SetTimer(core, WEEK, 5 * 60_000, None) };
         if !s.quiet || !s.files.is_empty() {
@@ -329,6 +333,23 @@ impl App {
         self.alone.set(0);
         self.with.set(keys::beside(0) & !MOD_WIN);
         self.ask_key(!on);
+        self.follow_mouse();
+    }
+
+    /// The mouse is followed only for whoever wants it.
+    fn follow_mouse(&self) {
+        let all = [VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2];
+        if self.choosing.get() {
+            Buttons::keep(all.into_iter());
+        } else {
+            Buttons::keep(all.into_iter().filter(|&k| [self.trigger.get(), self.english.get()].contains(&Trigger::Alone(k))));
+        }
+        let mut b = self.buttons.borrow_mut();
+        if !Buttons::kept() {
+            *b = None;
+        } else if b.is_none() {
+            *b = Buttons::new(self.core);
+        }
     }
 
     fn chosen(&self, t: Trigger) {
@@ -344,13 +365,14 @@ impl App {
             this.set(was);
             self.ask_key(true);
             self.face.say(if taken {
-                crate::words::t("هذا المفتاح مخصص للوظيفة الأخرى. اختر مفتاحًا آخر.", "That key already does the other job. Choose a different key.")
+                crate::words::t("مخصص للوظيفة الأخرى، اختر غيره", "Taken. Choose another key")
             } else if t.allowed() {
-                crate::words::t("هذا المفتاح مستخدم في برنامج آخر. اختر مفتاحًا آخر.", "Another program is using that key. Choose a different key.")
+                crate::words::t("يستخدمه برنامج آخر، اختر غيره", "In use by another program")
             } else {
-                crate::words::t("هذا المفتاح يُستخدم في الكتابة. أضف إليه Ctrl أو Alt.", "That key is used for typing. Add Ctrl or Alt to it.")
+                crate::words::t("يُستخدم في الكتابة، أضف Ctrl أو Alt", "Used for typing. Add Ctrl or Alt")
             });
         }
+        self.follow_mouse();
         self.face.refresh();
     }
 
@@ -359,7 +381,7 @@ impl App {
             // On the orb, its capsule or its list: that is not for another program. Anywhere else, the list is only closed.
             Raw::Mouse if Card::over() || self.ball.over() || self.pair.over() => {}
             Raw::Mouse if Card::floating() => Card::close_floating(),
-            Raw::Mouse if self.held.get() && !self.free.get() && matches!(self.current(), Trigger::Alone(_)) => self.spoil(),
+            Raw::Mouse if self.held.get() && !self.free.get() && matches!(self.current(), Trigger::Alone(k) if !keys::button(k)) => self.spoil(),
             Raw::Mouse => {}
             Raw::Key(vk, down) if self.choosing.get() => {
                 let modifier = (VK_LSHIFT..=VK_RMENU).contains(&vk);
@@ -379,6 +401,11 @@ impl App {
                     if down {
                         self.alone.set(vk);
                     } else if self.alone.get() == vk {
+                        self.chosen(Trigger::Alone(vk));
+                    }
+                } else if keys::button(vk) {
+                    // When it is let go: the press that chose it is not also the first to speak with.
+                    if !down {
                         self.chosen(Trigger::Alone(vk));
                     }
                 } else if down && !matches!(vk, VK_LWIN | VK_RWIN) {
@@ -405,7 +432,8 @@ impl App {
                         self.down(beside != 0 || win::down(VK_LBUTTON) || win::down(VK_RBUTTON));
                     }
                 }
-                Trigger::Alone(k) if down && self.held.get() => {
+                // Alt with another key is for another program; beside a button of the mouse, a key means nothing.
+                Trigger::Alone(k) if down && self.held.get() && !keys::button(k) => {
                     if win::down(k) {
                         self.spoil();
                     } else {
@@ -692,7 +720,7 @@ impl App {
         if self.free.get() {
             return self.comes_in();
         }
-        if !self.held.get() || self.spoilt.get() || !win::down(self.current().vk()) {
+        if !self.held.get() || self.spoilt.get() || !keys::down(self.current().vk()) {
             if !self.sure.get() {
                 self.leave();
             }
@@ -715,7 +743,7 @@ impl App {
             return;
         }
         if !self.sure.replace(true) {
-            if let Trigger::Alone(k) = self.current() {
+            if let Some(k) = Some(self.current().vk()).filter(|&k| matches!(self.current(), Trigger::Alone(_)) && !keys::button(k)) {
                 *self.shield.borrow_mut() = Some(Shield::new(k));
             }
             if win::down(VK_MENU) {
@@ -1351,6 +1379,7 @@ unsafe extern "system" fn core_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             }
             return unsafe { DefWindowProcW(h, m, w, l) };
         }
+        keys::BUTTON => a.raw(Raw::Key(w as u16, l != 0)),
         WM_HOTKEY if !a.held.get() => {
             if !a.ending.get() {
                 a.turning.set(w == 2);
@@ -1385,7 +1414,7 @@ unsafe extern "system" fn core_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 }
             }
             WATCH => {
-                if a.sure.get() && !a.ending.get() && (!win::down(a.current().vk()) || a.since.get().elapsed() > Duration::from_secs(300)) {
+                if a.sure.get() && !a.ending.get() && (!keys::down(a.current().vk()) || a.since.get().elapsed() > Duration::from_secs(300)) {
                     a.held.set(false);
                     a.let_go();
                 }

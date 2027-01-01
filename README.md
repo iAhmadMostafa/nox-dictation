@@ -16,6 +16,7 @@ On your own Windows computer. No account, no internet, nothing sent anywhere.</p
 - **The right microphone.** It listens to the one that hears you, even when Windows prefers another. Or choose one in the settings, and try it there.
 - **Change the language while you speak.** Click the orb and choose. Beside a translation, a capsule above it says from which language to which; click either side, or the arrow to swap them.
 - **Arabic mixed with English.** If you mix the two in one sentence, turn this on in the settings: the English words it recognizes are written in English letters. It is off at first, and it misses many of them.
+- **A mouse button as the key.** In the settings press Change, then the wheel button or one of the two at the side of the mouse. It is then kept for Nox.
 - **Hands free.** Tap the key twice and speak: each sentence is written when you finish it, in its own language. One tap ends it, or eight quiet seconds.
 - **Your own words.** List names and terms, and it writes them your way: `فارماكولوجي = Pharmacology`.
 - **Writes recordings.** Drop a voice note, a lecture or a video on its window: mp3, m4a, wav, ogg, opus, flac, wma, mp4, webm and more. Save the words as text, or as subtitles (SRT) with their times.

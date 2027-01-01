@@ -1,19 +1,21 @@
 //! The key that is held to speak. A modifier alone (the left Alt, to begin with) is followed through raw input, not a
 //! keyboard hook: Windows takes a hook away without a word when the program is late once, and a hook makes all typing wait
 //! for this program. A key with others beside it (Ctrl + Space), or F1 to F24, is asked of Windows as a hotkey, so the
-//! program in front does not receive it too.
+//! program in front does not receive it too. A button of the mouse can be kept from the program in front by a hook alone (the
+//! browser would go back a page each time somebody speaks): there is one only while such a button is the chosen key.
 
 use crate::{win, words::t};
-use std::sync::{Arc, atomic::{AtomicBool, AtomicU16, Ordering::Relaxed}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU8, Ordering::Relaxed}, mpsc::channel};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::*,
+    System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
     UI::{Input::{KeyboardAndMouse::*, *}, WindowsAndMessaging::*},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trigger {
-    /// A left or right Alt, Ctrl or Shift, by itself.
+    /// A left or right Alt, Ctrl or Shift, or a button of the mouse, by itself.
     Alone(u16),
     /// A key, with these beside it (MOD_ALT, MOD_CONTROL, MOD_SHIFT).
     With(u32, u16),
@@ -23,6 +25,16 @@ impl Default for Trigger {
     fn default() -> Trigger {
         Trigger::Alone(VK_LMENU)
     }
+}
+
+/// A button of the mouse that may be the key: the wheel's, or one of the two at the side. Never those one clicks with.
+pub fn button(vk: u16) -> bool {
+    [VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2].contains(&vk)
+}
+
+/// Is it down? A button that is kept from everybody else is not down for Windows either.
+pub fn down(vk: u16) -> bool {
+    if button(vk) { DOWN.load(Relaxed) & 1 << vk != 0 } else { win::down(vk) }
 }
 
 /// Keys that write or move nothing, and so may be taken by themselves.
@@ -49,7 +61,7 @@ impl Trigger {
     /// Never a key that would stop somebody from writing.
     pub fn allowed(self) -> bool {
         match self {
-            Trigger::Alone(k) => (VK_LSHIFT..=VK_RMENU).contains(&k),
+            Trigger::Alone(k) => (VK_LSHIFT..=VK_RMENU).contains(&k) || button(k),
             Trigger::With(m, k) => m & !(MOD_ALT | MOD_CONTROL | MOD_SHIFT) == 0 && k > 6 && k < 255 && k != VK_ESCAPE && !(VK_SHIFT..=VK_MENU).contains(&k) && !(VK_LSHIFT..=VK_RMENU).contains(&k) && (free_alone(k) || m & (MOD_ALT | MOD_CONTROL) != 0),
         }
     }
@@ -62,6 +74,9 @@ impl Trigger {
                 VK_LCONTROL => t("Ctrl الأيسر", "Left Ctrl"),
                 VK_RCONTROL => t("Ctrl الأيمن", "Right Ctrl"),
                 VK_LSHIFT => t("Shift الأيسر", "Left Shift"),
+                VK_MBUTTON => t("عجلة الماوس", "Mouse wheel button"),
+                VK_XBUTTON1 => t("زر الماوس 4", "Mouse button 4"),
+                VK_XBUTTON2 => t("زر الماوس 5", "Mouse button 5"),
                 _ => t("Shift الأيمن", "Right Shift"),
             }
             .into(),
@@ -203,20 +218,91 @@ unsafe extern "system" fn repeat(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
+/// The buttons of the mouse that are kept (a bit for each), those that are down, and who is told.
+static KEPT: AtomicU8 = AtomicU8::new(0);
+static DOWN: AtomicU8 = AtomicU8::new(0);
+static TOLD: AtomicIsize = AtomicIsize::new(0);
+
+/// Sent to the window that asked: which button, and whether it goes down.
+pub const BUTTON: u32 = WM_APP + 9;
+
+/// Follows the mouse, on a thread that does nothing else, so that the pointer never waits.
+pub struct Buttons(u32);
+
+impl Buttons {
+    pub fn new(to: HWND) -> Option<Buttons> {
+        TOLD.store(to as isize, Relaxed);
+        let (say, said) = channel();
+        std::thread::spawn(move || unsafe {
+            let mut m: MSG = std::mem::zeroed();
+            // Makes the thread one that can be written to, before its number is given.
+            PeekMessageW(&mut m, null_mut(), 0, 0, PM_NOREMOVE);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            let h = SetWindowsHookExW(WH_MOUSE_LL, Some(click), win::instance(), 0);
+            let _ = say.send((!h.is_null()).then(|| GetCurrentThreadId()));
+            while !h.is_null() && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {}
+            UnhookWindowsHookEx(h);
+            DOWN.store(0, Relaxed);
+        });
+        said.recv().ok().flatten().map(Buttons)
+    }
+
+    /// Only these are kept; the rest go where they went.
+    pub fn keep(all: impl Iterator<Item = u16>) {
+        KEPT.store(all.filter(|&k| button(k)).fold(0, |b, k| b | 1 << k), Relaxed);
+    }
+
+    pub fn kept() -> bool {
+        KEPT.load(Relaxed) != 0
+    }
+}
+
+impl Drop for Buttons {
+    fn drop(&mut self) {
+        unsafe { PostThreadMessageW(self.0, WM_QUIT, 0, 0) };
+    }
+}
+
+unsafe extern "system" fn click(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 && w as u32 != WM_MOUSEMOVE {
+            let side = || if (*(l as *const MSLLHOOKSTRUCT)).mouseData >> 16 == 1 { VK_XBUTTON1 } else { VK_XBUTTON2 };
+            let what = match w as u32 {
+                WM_MBUTTONDOWN => Some((VK_MBUTTON, true)),
+                WM_MBUTTONUP => Some((VK_MBUTTON, false)),
+                WM_XBUTTONDOWN => Some((side(), true)),
+                WM_XBUTTONUP => Some((side(), false)),
+                _ => None,
+            };
+            if let Some((vk, down)) = what {
+                let bit = 1u8 << vk;
+                // A button that was let through going down is let through coming up, and the other way round.
+                let ours = if down { KEPT.load(Relaxed) & bit != 0 } else { DOWN.load(Relaxed) & bit != 0 };
+                if ours {
+                    if down { DOWN.fetch_or(bit, Relaxed) } else { DOWN.fetch_and(!bit, Relaxed) };
+                    PostMessageW(TOLD.load(Relaxed) as HWND, BUTTON, vk as WPARAM, down as LPARAM);
+                    return 1;
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), code, w, l)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_kept_key_comes_back_the_same() {
-        for t in [Trigger::default(), Trigger::Alone(VK_RCONTROL), Trigger::With(0, VK_F8), Trigger::With(MOD_CONTROL | MOD_SHIFT, VK_SPACE)] {
+        for t in [Trigger::default(), Trigger::Alone(VK_RCONTROL), Trigger::Alone(VK_XBUTTON1), Trigger::With(0, VK_F8), Trigger::With(MOD_CONTROL | MOD_SHIFT, VK_SPACE)] {
             assert_eq!(Trigger::read(&t.write()), Some(t));
         }
     }
 
     #[test]
     fn no_key_that_somebody_writes_with() {
-        for t in ["65", "0+65", "0+32", "4+65", "0+13", "2+27", "91", "", "x", "2+18"] {
+        for t in ["65", "0+65", "0+32", "4+65", "0+13", "2+27", "91", "", "x", "2+18", "1", "2", "3", "7", "2+5"] {
             assert_eq!(Trigger::read(t), None, "{t}");
         }
     }
