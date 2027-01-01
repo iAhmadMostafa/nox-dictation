@@ -98,6 +98,7 @@ const KEEP: u16 = 1014;
 const FACE: u16 = 1020;
 const STARTS: u16 = 1030;
 const LOOKS: u16 = 1031;
+const MIXED: u16 = 1036;
 const UPDATE: u16 = 1032;
 const INSTALL: u16 = 1050;
 const RECORD: u16 = 1070;
@@ -583,6 +584,7 @@ impl Face {
         let cy = row(y, &mut top, name, "", whole);
         y.few(y.w - pad - whole, cy, name, &all);
         for (id, name, under, on) in [
+            (MIXED, t("العربية الممزوجة بالإنجليزية", "Arabic mixed with English"), t("كتابة الكلمات الإنجليزية بحروفها عند التعرف عليها", "Writes the English words it recognizes in English letters"), kept::mixed()),
             (STARTS, t("التشغيل مع ويندوز", "Open with Windows"), t("يعمل في الخلفية بجوار الساعة", "Runs quietly beside the clock"), kept::starts()),
             (LOOKS, t("البحث عن التحديثات", "Check for updates"), t("مرة أسبوعيًا، ولا يُنزَّل شيء دون موافقتك", "Once a week. Nothing downloads without your OK"), kept::looks()),
         ] {
@@ -1321,6 +1323,10 @@ impl Face {
             FACE | 1021 => set_arabic(id == FACE),
             STARTS if self.page.get() == Some(Page::Setup) => a.starts.set(!a.starts.get()),
             STARTS => kept::set_starts(!kept::starts()),
+            MIXED => {
+                kept::set_mixed(!kept::mixed());
+                a.anew();
+            }
             LOOKS => kept::set_looks(!kept::looks()),
             // One touch for all of it: looks, downloads and puts it in place.
             UPDATE => a.update(true),
@@ -1531,7 +1537,7 @@ unsafe extern "system" fn face_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             }
             WM_GETMINMAXINFO => {
                 let i = &mut *(l as *mut MINMAXINFO);
-                (i.ptMinTrackSize.x, i.ptMinTrackSize.y) = (s(520.0), s(660.0));
+                (i.ptMinTrackSize.x, i.ptMinTrackSize.y) = (s(520.0), s(700.0));
             }
             WM_COMMAND if w >> 16 == 0 => f.pressed(w as u16),
             WM_COMMAND if w >> 16 == EN_CHANGE as usize && w & 0xFFFF == EDIT && f.page.get() == Some(Page::Home) => f.take(),

@@ -24,12 +24,14 @@ pub struct Engine {
     apart: Vec<&'static str>,
     mine: Mine,
     terms: Mine,
+    /// English words inside Arabic are looked for.
+    mixed: bool,
 }
 
 impl Engine {
     pub fn new(dir: &Path) -> Engine {
         let models = PACKS.iter().map(|_| OnceCell::new()).collect();
-        Engine { dir: dir.into(), models, which: OnceCell::new(), turner: OnceCell::new(), apart: tongues::told_apart(dir), mine: Mine::read(&kept::words()), terms: Mine::terms(mix::TERMS) }
+        Engine { dir: dir.into(), models, which: OnceCell::new(), turner: OnceCell::new(), apart: tongues::told_apart(dir), mine: Mine::read(&kept::words()), terms: Mine::terms(if kept::mixed() { mix::TERMS } else { "" }), mixed: kept::mixed() }
     }
 
     /// Each language is loaded the first time it is spoken.
@@ -72,7 +74,7 @@ impl Engine {
         match other {
             Some((c, sure)) if sure >= 0.5 && sure > ar.max(en) => Lang::of(c).unwrap_or(ARABIC),
             // Arabic full of English words sounds like English: then the words tell.
-            _ if en >= 2.0 * ar && en >= 0.02 && !(ar >= 0.01 * en && self.arabic(pcm)) => ENGLISH,
+            _ if en >= 2.0 * ar && en >= 0.02 && !(self.mixed && ar >= 0.01 * en && self.arabic(pcm)) => ENGLISH,
             _ => ARABIC,
         }
     }
@@ -191,7 +193,7 @@ impl Engine {
     pub fn paper(&self, lang: Lang) -> Result<Paper<'_>, String> {
         let mut t = Transcription::new(self.load(lang)?, if lang == ARABIC { "ar-EG" } else { lang.it().code }, 4)?;
         t.set_context_phrases(&self.mine.expected(lang == ARABIC), LEAN);
-        let other = (lang == ARABIC && tongues::file(&self.dir, ENGLISH.it().pack).exists()).then_some(self);
+        let other = (self.mixed && lang == ARABIC && tongues::file(&self.dir, ENGLISH.it().pack).exists()).then_some(self);
         Ok(Paper { t, mine: &self.mine, other, pcm: Vec::new(), gone: 0, text: String::new(), end: 0.0, run: 0, lines: Vec::new() })
     }
 }

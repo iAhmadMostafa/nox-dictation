@@ -52,6 +52,15 @@ pub fn set_mic(id: Option<&str>) {
     win::write(KEY, "Mic", id.unwrap_or(""));
 }
 
+/// English words inside Arabic in English letters; only for whoever asks for it.
+pub fn mixed() -> bool {
+    win::read(KEY, "Mixed").as_deref() == Some("yes")
+}
+
+pub fn set_mixed(on: bool) {
+    win::write(KEY, "Mixed", if on { "yes" } else { "no" });
+}
+
 /// «My words», as they were typed.
 pub fn words() -> String {
     win::read(KEY, "Words").unwrap_or_default()
