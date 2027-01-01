@@ -1329,7 +1329,11 @@ impl Face {
             }
             LOOKS => kept::set_looks(!kept::looks()),
             // One touch for all of it: looks, downloads and puts it in place.
-            UPDATE => a.update(true),
+            // «Check now» only looks; a version that was found is brought by the next touch, on the button that says so.
+            UPDATE => {
+                let found = matches!(*a.news.borrow(), News::Found(..));
+                a.update(found);
+            }
             INSTALL => a.install(),
             SMALL => {
                 unsafe { ShowWindow(self.hwnd(), SW_MINIMIZE) };
