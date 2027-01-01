@@ -146,6 +146,11 @@ pub fn forget(key: &str, name: Option<&str>) {
     };
 }
 
+/// A page of Windows' settings.
+pub fn visit(page: &str) {
+    unsafe { windows_sys::Win32::UI::Shell::ShellExecuteW(null_mut(), w("open").as_ptr(), w(page).as_ptr(), null(), null(), SW_SHOWNORMAL) };
+}
+
 /// A window class, and a window of it.
 pub fn window(class: &str, proc: WNDPROC, title: &str, style: u32, ex: u32, r: (i32, i32, i32, i32), parent: HWND) -> HWND {
     unsafe {

@@ -3,7 +3,8 @@
 
 use crate::app::{self, News, app};
 use crate::hear;
-use crate::float::{Card, CardLine};
+use crate::float::{Card, CardLine, Spot};
+use crate::mic::{self, Input};
 use crate::orb::{Orb, Pose};
 use crate::paint::*;
 use crate::tongues::{self, Lang, OWN, PACKS};
@@ -27,6 +28,8 @@ enum Page {
     Tongues,
     /// Somebody's own words.
     Words,
+    /// Which microphone is heard, and trying it.
+    Mics,
     Setup,
 }
 
@@ -41,8 +44,8 @@ enum Kind {
     Quiet,
     /// An arrow, back the way one came.
     Back,
-    /// Words that are copied by a touch, with a small word at their end.
-    Row,
+    /// One of several under each other, with a tick on the one that is taken.
+    Choice,
     /// One of a few choices beside each other.
     Pick,
     /// What is chosen now, with a list behind it.
@@ -108,6 +111,11 @@ const SECOND: u16 = 1077;
 const GET: u16 = 1078;
 const DROP: u16 = 1080;
 const RECENT: u16 = 1079;
+const MICS: u16 = 1081;
+const TRY: u16 = 1082;
+const ALLOW: u16 = 1083;
+/// «Automatic», then one for each microphone.
+const MIC: u16 = 1300;
 const SMALL: u16 = 1060;
 const SHUT: u16 = 1061;
 /// One for each place in the list of languages: the same buttons stay while the list is turned.
@@ -141,6 +149,8 @@ pub struct Face {
     /// Which of the last words was just copied; or 9 for the whole paper.
     copied: Cell<Option<u16>>,
     note: RefCell<String>,
+    /// The microphones that are there, asked of Windows when the page opens and when one comes or goes.
+    inputs: RefCell<Vec<Input>>,
     orb: RefCell<Option<(i32, Vec<u32>)>>,
     brush: Cell<usize>,
     under: Cell<usize>,
@@ -263,6 +273,15 @@ impl Face {
         (fit, (PACKS.len() - OWN).div_ceil(fit))
     }
 
+    pub fn tongue_page(&self) {
+        self.go(Page::Tongues);
+    }
+
+    pub fn mics(&self) {
+        *self.inputs.borrow_mut() = mic::inputs();
+        self.go(Page::Mics);
+    }
+
     pub fn main(&self) {
         self.open();
         self.go(Page::Home);
@@ -270,6 +289,7 @@ impl Face {
 
     fn go(&self, p: Page) {
         self.keep();
+        self.hush();
         self.note.borrow_mut().clear();
         self.copied.set(None);
         self.page.set(Some(p));
@@ -294,6 +314,12 @@ impl Face {
         set(34, colorref(l.line));
     }
 
+    /// The microphone is tried no longer.
+    fn hush(&self) {
+        app().try_mic(false);
+        unsafe { KillTimer(self.hwnd(), 2) };
+    }
+
     fn build(&self, w: i32, h: i32) -> Lay {
         let mut y = Lay { w, ar: arabic(), l: look(), draw: Vec::new(), touch: Vec::new() };
         let (page, down) = (self.page.get(), strip());
@@ -301,6 +327,7 @@ impl Face {
             Some(Page::Home) => self.home(&mut y, h - down),
             Some(Page::Settings) => self.choices(&mut y, h - down),
             Some(Page::Tongues) => self.tongues(&mut y, h - down),
+            Some(Page::Mics) => self.microphones(&mut y, h - down),
             Some(Page::Words) => self.mine(&mut y, h - down),
             Some(Page::Setup) => self.setup(&mut y, h - down),
             None => {}
@@ -324,7 +351,7 @@ impl Face {
     /// Where the two boxes of the first page are; the second only for the translation.
     fn halves(w: i32, h: i32, two: bool) -> [Box2; 2] {
         let (pad, top) = (s(32.0), s(if two { 118.0 } else { 66.0 }));
-        let all = (h - s(124.0) - top).max(s(160.0));
+        let all = (h - s(if two { 124.0 } else { 162.0 }) - top).max(s(160.0));
         let one = if two { (all - s(12.0)) / 2 } else { all };
         [bx(pad, top, w - 2 * pad, one), bx(pad, top + one + s(12.0), w - 2 * pad, one)]
     }
@@ -414,6 +441,12 @@ impl Face {
                 y.touch(GET, Kind::Full, &word, bx(b.x + (b.w - bw) / 2, mid - s(6.0), bw, s(40.0)), false, l.card);
             }
         }
+        // What is spoken, over the orb; the translation has it above its boxes.
+        if !two {
+            let word = from.map_or(t("اكتشاف اللغة", "Detect language"), Lang::spoken);
+            let w = wide(word, ACTION) + s(64.0);
+            y.touch(HEARS, Kind::List, word, bx((y.w - w) / 2, h - s(152.0), w, s(34.0)), false, l.page).name = format!("{}: {word}", t("لغة التحدّث", "Spoken language"));
+        }
         // The orb: a touch, and it listens
         let (cx, cy, n) = (y.w / 2, h - s(62.0), s(132.0) & !1);
         let listens = a.recording();
@@ -455,7 +488,7 @@ impl Face {
             line(a.english.get().name(), format!("{} {}", t("اضغط مطوّلًا ليُترجم إلى", "Hold and speak to type in"), kept::target().name())),
             line(format!("{own} ×2"), t("تسجيل متواصل، وضغطة لإنهائه", "Hands-free. Press once to stop").into()),
         ];
-        let foot = t("تعمل في أي برنامج. تحدّث بالعربية أو الإنجليزية، وبدّل بينهما كما تشاء.", "They work in any app. Speak Arabic or English, and switch between them freely.");
+        let foot = t("تعمل في أي برنامج. ولتغيير اللغة أثناء الكلام، اضغط على الكرة.", "They work in any app. To change language while you speak, click the orb.");
         Card::open(self.hwnd(), t("اختصارات لوحة المفاتيح", "Keyboard shortcuts"), foot, lines, under.and_then(|id| self.below(id)));
     }
 
@@ -506,17 +539,18 @@ impl Face {
         let row = |y: &mut Lay, top: &mut i32, name: &str, under: &str, end: i32| {
             y.draw.push(Draw::Round(bx(pad, *top, inner, 1), 0.0, l.line));
             let w = inner - end - s(12.0);
-            let b = y.at(pad, *top + s(if under.is_empty() { 21.0 } else { 9.0 }), w, s(26.0));
+            let b = y.at(pad, *top + s(if under.is_empty() { 17.0 } else { 5.0 }), w, s(26.0));
             y.text(name, ITEM, b);
-            let b = y.at(pad, *top + s(34.0), w, s(24.0));
+            let b = y.at(pad, *top + s(30.0), w, s(24.0));
             y.text(under, NOTE, b);
-            *top += s(68.0);
-            *top - s(68.0) + s(14.0)
+            *top += s(61.0);
+            *top - s(61.0) + s(10.0)
         };
         // The two keys
+        let turns = format!("{} {}", t("اضغط مطوّلًا للترجمة إلى", "Hold to translate into"), kept::target().name());
         for (id, second, name, under, key) in [
             (KEY, false, t("مفتاح الإملاء", "Dictation key"), t("اضغط مطوّلًا وتحدّث", "Hold and speak"), a.trigger.get()),
-            (SECOND, true, t("مفتاح الترجمة", "Translation key"), t("اضغط مطوّلًا للكتابة بالإنجليزية", "Hold to type in English"), a.english.get()),
+            (SECOND, true, t("مفتاح الترجمة", "Translation key"), turns.as_str(), a.english.get()),
         ] {
             let choosing = a.choosing.get() && a.second.get() == second;
             let word = if choosing { t("إلغاء", "Cancel") } else { t("تغيير", "Change") };
@@ -530,8 +564,11 @@ impl Face {
             }
         }
         // What is heard, and somebody's own words
-        let hears = kept::lang().map_or(t("تحديد تلقائي للغة", "Detected automatically"), Lang::name);
+        let hears = kept::lang().map_or(t("تحديد تلقائي للغة", "Detected automatically"), Lang::spoken);
+        let own = kept::mic().map(|m| self.inputs.borrow().iter().find(|i| i.id == m).map_or_else(|| t("الميكروفون المحدد غير موصول", "The chosen one is not connected").to_string(), |i| i.name.clone()));
+        let own = own.unwrap_or_else(|| t("اختيار تلقائي", "Chosen automatically").into());
         for (id, name, under, word) in [
+            (MICS, t("الميكروفون", "Microphone"), own.as_str(), t("إدارة", "Manage")),
             (TONGUES, t("اللغات", "Languages"), hears, t("إدارة", "Manage")),
             (WORDS_, t("كلمات مخصصة", "Custom words"), t("أسماء ومصطلحات تُكتب كما تحددها", "Names and terms, spelled your way"), t("تعديل", "Edit")),
         ] {
@@ -577,6 +614,62 @@ impl Face {
         }
     }
 
+    fn microphones(&self, y: &mut Lay, h: i32) {
+        let (pad, l, a) = (s(32.0), y.l, app());
+        self.head(y, t("الميكروفون", "Microphone"));
+        let inner = y.w - 2 * pad;
+        let all = self.inputs.borrow();
+        // One that was chosen and is not there now leaves the choice to the program until it is back.
+        let chosen = kept::mic().and_then(|m| all.iter().position(|i| i.id == m));
+        let mut top = s(74.0);
+        let foot = h - s(150.0);
+        let auto = t("اختيار تلقائي", "Automatic").to_string();
+        let rows = std::iter::once((auto, t("يستخدم الميكروفون الذي يلتقط صوتك", "Uses the one that picks up your voice"))).chain(all.iter().map(|i| (i.name.clone(), "")));
+        for (n, (name, under)) in rows.enumerate() {
+            let tall = s(if under.is_empty() { 50.0 } else { 64.0 });
+            if top + tall > foot {
+                break;
+            }
+            y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
+            let on = chosen.map_or(0, |c| c + 1) == n;
+            let c = y.touch(MIC + n as u16, Kind::Choice, &name, bx(pad - s(10.0), top + s(3.0), inner + s(20.0), tall - s(5.0)), on, l.page);
+            c.end = under.into();
+            c.name = format!("{name}{}", if on { t("، محدد", ", selected") } else { "" });
+            top += tall;
+        }
+        y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
+        // Trying it: how loud it hears, and which one is heard
+        let trying = a.trying.borrow();
+        let (level, state) = match trying.as_ref() {
+            Some((m, _)) if m.failed() && mic::blocked() => (0.0, t("ويندوز يمنع الوصول إلى الميكروفون.", "Windows is blocking the microphone.").to_string()),
+            Some((m, _)) if m.failed() => (0.0, t("تعذّر تشغيل الميكروفون. تحقق من توصيله.", "The microphone could not start. Check that it is connected.").into()),
+            Some((m, _)) => (m.level(), format!("{} {}", t("يستمع عبر:", "Listening through:"), m.name())),
+            None if mic::blocked() => (0.0, t("ويندوز يمنع الوصول إلى الميكروفون.", "Windows is blocking the microphone.").into()),
+            None if all.is_empty() => (0.0, t("لا يوجد ميكروفون متصل.", "No microphone is connected.").into()),
+            None => (0.0, t("جرّب الميكروفون، وتحرّك المؤشر يعني أن صوتك مسموع.", "Try it. If the bar moves, you are heard.").into()),
+        };
+        let b = y.at(pad, foot + s(8.0), inner, s(26.0));
+        y.text(&state, NOTE, b);
+        let bar = bx(pad, foot + s(46.0), inner, s(8.0));
+        y.draw.push(Draw::Round(bar, 99.0, l.line));
+        // From a whisper to a loud voice, as the ear measures it.
+        let far = ((20.0 * level.max(1e-5).log10() + 56.0) / 44.0).clamp(0.0, 1.0);
+        if far > 0.0 {
+            let b = y.at(pad, bar.y, ((inner as f32 * far) as i32).max(s(8.0)), bar.h);
+            y.draw.push(Draw::Round(b, 99.0, l.blue));
+        }
+        let word = if trying.is_some() { t("إنهاء التجربة", "Stop") } else { t("تجربة الميكروفون", "Try it") };
+        let bw = y.room(word);
+        let r = y.at(pad, foot + s(76.0), bw, s(40.0));
+        y.touch(TRY, if trying.is_some() { Kind::Quiet } else { Kind::Full }, word, r, false, l.page);
+        if mic::blocked() {
+            let word = t("فتح إعدادات ويندوز", "Open Windows settings");
+            let w = y.room(word);
+            let r = y.at(pad + bw + s(10.0), foot + s(76.0), w, s(40.0));
+            y.touch(ALLOW, Kind::Quiet, word, r, false, l.page);
+        }
+    }
+
     fn tongues(&self, y: &mut Lay, h: i32) {
         let (pad, l, a) = (s(32.0), y.l, app());
         self.head(y, t("اللغات", "Languages"));
@@ -584,7 +677,7 @@ impl Face {
         let hears = kept::lang();
         let mut top = s(78.0);
         for (id, name, under, word) in [
-            (HEARS, t("لغة التحدّث", "Spoken language"), t("التلقائي يفهم التبديل بين اللغات", "Automatic follows you between languages"), hears.map_or(t("تلقائي", "Automatic"), Lang::name)),
+            (HEARS, t("لغة التحدّث", "Spoken language"), t("التلقائي يفهم التبديل بين اللغات", "Automatic follows you between languages"), hears.map_or(t("تلقائي", "Automatic"), Lang::spoken)),
         ] {
             y.draw.push(Draw::Round(bx(pad, top, inner, 1), 0.0, l.line));
             let bw = y.room(word) + s(16.0);
@@ -720,16 +813,15 @@ impl Face {
     /// A list under what was touched, with the one that is chosen now; `pick` is told which is taken.
     fn list(&self, id: u16, all: &[(String, bool)], pick: impl FnOnce(usize) + 'static) {
         let Some(r) = self.touch.borrow().iter().find(|c| c.0.id == id).map(|c| c.0.r) else { return };
-        let w = r.w.max(s(220.0));
-        let mut p = POINT { x: if arabic() { r.x } else { r.x + r.w }, y: r.y + r.h + s(6.0) };
-        // It begins where the button does, and stays in the window.
-        if arabic() {
-            p.x = r.x + r.w - w;
-        } else {
-            p.x = r.x + w;
-        }
+        let w = r.w.max(s(240.0));
+        let mut c: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.hwnd(), &mut c) };
+        // Low in the window it opens upwards. It begins where the button does; over the middle of the page, in the middle.
+        let up = r.y > c.bottom / 2;
+        let left = if up { r.x + (r.w - w) / 2 } else if arabic() { r.x + r.w - w } else { r.x };
+        let mut p = POINT { x: if arabic() { left } else { left + w }, y: if up { r.y - s(6.0) } else { r.y + r.h + s(6.0) } };
         unsafe { ClientToScreen(self.hwnd(), &mut p) };
-        Card::list(self.hwnd(), all, (p.x, p.y), w, move |i| {
+        Card::list(self.hwnd(), all, if up { Spot::Over(p.x, p.y) } else { Spot::Under(p.x, p.y) }, w, move |i| {
             pick(i);
             app().face.refresh();
         });
@@ -1091,20 +1183,27 @@ impl Face {
                 let x = if c.on != arabic() { t.x + t.w - n - s(3.0) } else { t.x + s(3.0) };
                 p.round(bx(x, t.y + s(3.0), n, n), 99.0, 0xFFFFFF);
             }
-            Kind::Row => {
+            Kind::Choice => {
                 if hot || press || focus {
                     p.round(whole, 12.0 * k, shade(if l.dark { l.card } else { 0xEBEBEF }));
                 }
-                let end = if hot && !c.on { t("نسخ", "Copy") } else { &c.end };
-                let (pad, ew) = (s(10.0), wide(end, TAG) + s(4.0));
-                let ar = arabic();
-                let words = bx(if ar { pad + ew + s(12.0) } else { pad }, 0, w - 2 * pad - ew - s(12.0), h);
-                p.text(&c.text, WORDS, words, l.ink, Side::Start, false);
-                p.text(end, TAG, bx(if ar { pad } else { w - pad - ew }, 0, ew, h), if hot || c.on { l.blue } else { l.muted }, Side::End, false);
+                let (ar, pad, tick) = (arabic(), s(10.0), s(30.0));
+                let line = |y: i32, h: i32| bx(if ar { pad + tick } else { pad }, y, w - 2 * pad - tick, h);
+                if c.end.is_empty() {
+                    p.text(&c.text, ITEM, line(0, h), l.ink, Side::Start, false);
+                } else {
+                    p.text(&c.text, ITEM, line(s(4.0), s(28.0)), l.ink, Side::Start, false);
+                    p.text(&c.end, NOTE, line(s(30.0), s(24.0)), l.muted, Side::Start, false);
+                }
+                if c.on {
+                    let (x, y) = (if ar { pad + s(8.0) } else { w - pad - s(8.0) } as f32, h as f32 / 2.0);
+                    p.line((x - 6.0 * k, y), (x - 2.0 * k, y + 4.2 * k), 2.0 * k, l.blue);
+                    p.line((x - 2.0 * k, y + 4.2 * k), (x + 6.5 * k, y - 4.6 * k), 2.0 * k, l.blue);
+                }
             }
         }
         if focus {
-            p.ring(whole, if c.kind == Kind::Row { 12.0 * k } else { r }, 2.0 * k, l.blue);
+            p.ring(whole, if c.kind == Kind::Choice { 12.0 * k } else { r }, 2.0 * k, l.blue);
         }
         unsafe { BitBlt(d.hDC, 0, 0, w, h, p.dc, 0, 0, SRCCOPY) };
     }
@@ -1113,7 +1212,27 @@ impl Face {
         let a = app();
         match id {
             FILE => a.add(self.ask_files()),
-            SETTINGS => self.go(Page::Settings),
+            SETTINGS => {
+                *self.inputs.borrow_mut() = mic::inputs();
+                self.go(Page::Settings);
+            }
+            MICS => self.mics(),
+            ALLOW => win::visit("ms-settings:privacy-microphone"),
+            TRY => {
+                let on = a.trying.borrow().is_none();
+                a.try_mic(on);
+                if on {
+                    unsafe { SetTimer(self.hwnd(), 2, 70, None) };
+                }
+            }
+            MIC..=1331 => {
+                let id = (id - MIC).checked_sub(1).and_then(|i| self.inputs.borrow().get(i as usize).map(|i| i.id.clone()));
+                kept::set_mic(id.as_deref());
+                // What is being tried is the new one at once.
+                if a.trying.borrow().is_some() {
+                    a.try_mic(true);
+                }
+            }
             BACK | 2 => match self.page.get() {
                 Some(Page::Settings) => {
                     if a.choosing.get() {
@@ -1121,7 +1240,7 @@ impl Face {
                     }
                     self.go(Page::Home);
                 }
-                Some(Page::Tongues | Page::Words) => self.go(Page::Settings),
+                Some(Page::Tongues | Page::Words | Page::Mics) => self.go(Page::Settings),
                 _ => {}
             },
             STOP => a.stop_paper(),
@@ -1156,19 +1275,21 @@ impl Face {
             HEARS => {
                 let (now, all) = (kept::lang(), tongues::ready());
                 let mut names = vec![(t("اكتشاف اللغة", "Detect language").to_string(), now.is_none())];
-                names.extend(all.iter().map(|&l| (l.name().to_string(), now == Some(l))));
-                self.list(id, &names, move |i| {
-                    kept::set_lang(i.checked_sub(1).map(|i| all[i]));
-                    app().turn();
+                names.extend(all.iter().map(|&l| (l.spoken().to_string(), now == Some(l))));
+                names.push((t("لغات أخرى…", "More languages…").to_string(), false));
+                self.list(id, &names, move |i| match i.checked_sub(1).map(|i| all.get(i)) {
+                    None => app().hears(None),
+                    Some(Some(&l)) => app().hears(Some(l)),
+                    Some(None) if app().recording() => app().enough(),
+                    Some(None) => app().face.go(Page::Tongues),
                 });
             }
             TRANSLATE => {
                 let (now, all) = (kept::target(), turn::all().collect::<Vec<_>>());
                 let names: Vec<_> = all.iter().map(|&l| (l.name().to_string(), l == now)).collect();
                 self.list(id, &names, move |i| {
-                    kept::set_target(all[i]);
                     app().face.say("");
-                    app().turn();
+                    app().wants(all[i]);
                 });
             }
             DROP => {
@@ -1325,7 +1446,7 @@ unsafe extern "system" fn box_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: usi
             let busy = app().paper.borrow().busy;
             let words = match (first, busy, app().mode.get()) {
                 (true, true, _) => t("تحدّث الآن.\nاضغط على الكرة مرة أخرى للإنهاء.", "Speak now.\nPress the orb again to stop."),
-                (true, _, false) => t("اضغط على الكرة وتحدّث بالعربية أو الإنجليزية.\nيمكنك التبديل بينهما أثناء الكلام.", "Press the orb and speak Arabic or English.\nYou can switch between them as you go."),
+                (true, _, false) => t("اضغط على الكرة وتحدّث بالعربية أو الإنجليزية.\nولتحديد لغة بعينها، اخترها من أعلى الكرة.", "Press the orb and speak Arabic or English.\nTo fix one language, choose it above the orb."),
                 (true, _, true) => t("تحدّث، أو اكتب هنا للترجمة.", "Speak, or type here to translate."),
                 _ => t("تظهر الترجمة هنا.", "The translation appears here."),
             };
@@ -1429,6 +1550,21 @@ unsafe extern "system" fn face_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 DeleteObject(f.brush.replace(CreateSolidBrush(colorref(k.card)) as usize) as _);
                 return f.brush.get() as LRESULT;
             }
+            WM_TIMER if w == 2 => {
+                let over = app().trying.borrow().as_ref().is_none_or(|t| t.1.elapsed().as_secs() >= 30);
+                if over {
+                    f.hush();
+                }
+                f.refresh();
+            }
+            // A microphone came or went.
+            WM_DEVICECHANGE if matches!(f.page.get(), Some(Page::Mics | Page::Settings)) => {
+                let now = mic::inputs();
+                if *f.inputs.borrow() != now {
+                    *f.inputs.borrow_mut() = now;
+                    f.refresh();
+                }
+            }
             WM_TIMER => {
                 KillTimer(h, 1);
                 f.copied.set(None);
@@ -1468,6 +1604,7 @@ unsafe extern "system" fn face_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     app().choose(false, false);
                 }
                 f.keep();
+                f.hush();
                 // Closed, it waits beside the clock, and what it was drawn with is let go.
                 f.h.set(0);
                 f.touch.borrow_mut().clear();

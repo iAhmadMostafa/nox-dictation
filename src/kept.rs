@@ -43,6 +43,15 @@ pub fn set_seen() {
     win::write_number(KEY, "Seen", 1);
 }
 
+/// The microphone that was chosen; `None` takes the one that hears.
+pub fn mic() -> Option<String> {
+    win::read(KEY, "Mic").filter(|m| !m.is_empty())
+}
+
+pub fn set_mic(id: Option<&str>) {
+    win::write(KEY, "Mic", id.unwrap_or(""));
+}
+
 /// «My words», as they were typed.
 pub fn words() -> String {
     win::read(KEY, "Words").unwrap_or_default()

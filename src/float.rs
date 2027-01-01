@@ -1,5 +1,6 @@
 //! What floats over the taskbar: the orb alone while somebody speaks, and a few words only when something went wrong.
-//! Neither takes the focus, and the mouse goes through both.
+//! Neither takes the focus. The orb can be touched while it hears, and beside a translation a capsule over it says from which
+//! language to which.
 
 use crate::{orb::{Moment, Orb, State}, paint::*, win, words::arabic};
 use std::cell::{Cell, RefCell};
@@ -7,7 +8,28 @@ use std::ptr::null_mut;
 use std::time::Instant;
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
-const EX: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+const EX: u32 = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+
+/// The mouse is over this window, and it is there.
+fn over(h: HWND) -> bool {
+    unsafe {
+        let (mut p, mut r) = (POINT { x: 0, y: 0 }, std::mem::zeroed::<RECT>());
+        GetCursorPos(&mut p);
+        !h.is_null() && IsWindowVisible(h) != 0 && GetWindowRect(h, &mut r) != 0 && PtInRect(&r, p) != 0
+    }
+}
+
+/// Of what floats and is touched: it never takes the focus from the program that is written in, and the mouse is a hand.
+fn floats(m: u32) -> Option<LRESULT> {
+    match m {
+        WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as LRESULT),
+        WM_SETCURSOR => {
+            unsafe { SetCursor(LoadCursorW(null_mut(), IDC_HAND)) };
+            Some(1)
+        }
+        _ => None,
+    }
+}
 
 /// The part of the screen in use that the taskbar leaves free.
 fn screen() -> RECT {
@@ -56,6 +78,27 @@ impl Ball {
 
     pub fn place(&self, at: Option<(i32, i32)>) {
         self.place.set(at);
+    }
+
+    pub fn over(&self) -> bool {
+        over(self.h)
+    }
+
+    pub fn hears(&self) -> bool {
+        self.d.borrow().as_ref().is_some_and(|d| d.moment.state == State::Hear)
+    }
+
+    /// The middle of its upper edge, where a list or the capsule stands over it.
+    pub fn top(&self) -> (i32, i32) {
+        let n = crate::paint::s(132.0) & !1;
+        let (x, y) = self.d.borrow().as_ref().map_or_else(
+            || {
+                let r = screen();
+                ((r.left + r.right) / 2, r.bottom - n / 2 + crate::paint::s(8.0))
+            },
+            |d| self.place.get().unwrap_or((d.at.x + n / 2, d.at.y + n / 2)),
+        );
+        (x, y - crate::paint::s(54.0))
     }
 
     /// Away, unless it is already on its way after the last words.
@@ -133,11 +176,102 @@ unsafe extern "system" fn ball_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         }
         return 0;
     }
-    unsafe { DefWindowProcW(h, m, w, l) }
+    if m == WM_LBUTTONUP {
+        crate::app::app().orb_touched();
+        return 0;
+    }
+    floats(m).unwrap_or_else(|| unsafe { DefWindowProcW(h, m, w, l) })
+}
+
+/// «Arabic, an arrow, English», over the orb while what is said is wanted in another language. Each of the three is touched.
+pub struct Pair {
+    h: HWND,
+    /// How wide the first and the last are, as they stand from the side where reading begins.
+    parts: Cell<(i32, i32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum End {
+    From,
+    Swap,
+    To,
+}
+
+impl Pair {
+    pub fn new() -> Pair {
+        Pair { h: win::window("NoxDictation.Pair", Some(pair_proc), "", WS_POPUP, EX, (0, 0, 0, 0), null_mut()), parts: Cell::new((0, 0)) }
+    }
+
+    pub fn show(&self, from: &str, to: &str, at: (i32, i32)) {
+        let (l, k, ar) = (look(), scale(), arabic());
+        let (h, mid, pad) = (s(36.0), s(36.0), s(18.0));
+        let (a, b) = (wide(from, ACTION) + pad + s(6.0), wide(to, ACTION) + pad + s(6.0));
+        self.parts.set((a, b));
+        let w = a + mid + b;
+        let side = |x: i32, n: i32| bx(if ar { w - x - n } else { x }, 0, n, h);
+        let mut c = Canvas::new(w, h);
+        c.fill(l.card);
+        c.text(from, ACTION, side(s(6.0), a - s(6.0)), l.ink, Side::Middle, false);
+        c.text(to, ACTION, side(a + mid, b - s(6.0)), l.ink, Side::Middle, false);
+        // The arrow goes the way reading does.
+        let (d, x, y) = (if ar { -1.0 } else { 1.0 }, side(a, mid).x as f32 + mid as f32 / 2.0, h as f32 / 2.0);
+        c.line((x - 7.0 * k * d, y), (x + 7.0 * k * d, y), 1.8 * k, l.blue);
+        c.line((x + 7.0 * k * d, y), (x + 2.5 * k * d, y - 4.5 * k), 1.8 * k, l.blue);
+        c.line((x + 7.0 * k * d, y), (x + 2.5 * k * d, y + 4.5 * k), 1.8 * k, l.blue);
+        c.ring(bx(0, 0, w, h), h as f32 / 2.0, k.max(1.0), l.line);
+        c.cut(bx(0, 0, w, h), h as f32 / 2.0);
+        show(self.h, &c, POINT { x: at.0 - w / 2, y: at.1 - h }, 1.0);
+        unsafe {
+            SetWindowTextW(self.h, win::w(&format!("{from} ← {to}")).as_ptr());
+            ShowWindow(self.h, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    pub fn hide(&self) {
+        unsafe { ShowWindow(self.h, SW_HIDE) };
+    }
+
+    pub fn over(&self) -> bool {
+        over(self.h)
+    }
+
+    /// Its upper edge, for a list over it.
+    pub fn top(&self) -> Option<(i32, i32)> {
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            (IsWindowVisible(self.h) != 0 && GetWindowRect(self.h, &mut r) != 0).then(|| ((r.left + r.right) / 2, r.top))
+        }
+    }
+
+    pub fn end(&self, x: i32) -> End {
+        let (a, b) = self.parts.get();
+        let x = if arabic() { a + s(36.0) + b - x } else { x };
+        if x < a { End::From } else if x < a + s(36.0) { End::Swap } else { End::To }
+    }
+}
+
+unsafe extern "system" fn pair_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_LBUTTONUP {
+        crate::app::app().pair_touched(l as i16 as i32);
+        return 0;
+    }
+    floats(m).unwrap_or_else(|| unsafe { DefWindowProcW(h, m, w, l) })
 }
 
 /// A capsule with a few words.
 pub struct Notice(HWND);
+
+/// What a touch on the notice does.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Does {
+    Nothing,
+    /// Windows' own page where microphones are allowed.
+    Allow,
+    /// The program's page of microphones.
+    Mics,
+}
+
+thread_local!(static DOES: Cell<Does> = const { Cell::new(Does::Nothing) });
 
 impl Notice {
     pub fn new() -> Notice {
@@ -145,6 +279,13 @@ impl Notice {
     }
 
     pub fn say(&self, words: &str, ms: u32) {
+        self.say_then(words, ms, Does::Nothing);
+    }
+
+    pub fn say_then(&self, words: &str, ms: u32, does: Does) {
+        DOES.set(does);
+        // With nothing to do on it, the mouse goes through.
+        unsafe { SetWindowLongW(self.0, GWL_EXSTYLE, (EX | if does == Does::Nothing { WS_EX_TRANSPARENT } else { 0 }) as i32) };
         let (l, r) = (look(), screen());
         let (pad, h, dot) = (s(22.0), s(46.0), s(8.0));
         let w = (wide(words, ACTION) + pad * 2 + dot + s(12.0)).min(r.right - r.left - s(40.0));
@@ -174,7 +315,12 @@ unsafe extern "system" fn notice_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             ShowWindow(h, SW_HIDE);
             return 0;
         }
-        DefWindowProcW(h, m, w, l)
+        if m == WM_LBUTTONUP {
+            ShowWindow(h, SW_HIDE);
+            crate::app::app().notice_touched(DOES.get());
+            return 0;
+        }
+        floats(m).unwrap_or_else(|| DefWindowProcW(h, m, w, l))
     }
 }
 
@@ -191,6 +337,20 @@ pub struct Card {
     top: Cell<usize>,
     /// A list to choose from: what a choice does.
     pick: RefCell<Option<Pick>>,
+    /// It stands over another program, and takes no focus from it.
+    float: Cell<bool>,
+}
+
+/// Where a card stands.
+#[derive(Clone, Copy)]
+pub enum Spot {
+    /// In the middle of its window.
+    Middle,
+    /// Under this corner, on the side where reading ends; or over it.
+    Under(i32, i32),
+    Over(i32, i32),
+    /// Over this point, its middle over it, and over every window.
+    Float(i32, i32),
 }
 
 type Pick = Box<dyn FnOnce(usize)>;
@@ -206,7 +366,7 @@ pub struct CardLine {
     pub touch: bool,
 }
 
-thread_local!(static CARD: Card = const { Card { h: Cell::new(0), lines: RefCell::new(Vec::new()), hot: Cell::new(None), title: RefCell::new(String::new()), foot: RefCell::new(String::new()), at: Cell::new((0, 0)), wide: Cell::new(0), top: Cell::new(0), pick: RefCell::new(None) } });
+thread_local!(static CARD: Card = const { Card { h: Cell::new(0), lines: RefCell::new(Vec::new()), hot: Cell::new(None), title: RefCell::new(String::new()), foot: RefCell::new(String::new()), at: Cell::new((0, 0)), wide: Cell::new(0), top: Cell::new(0), pick: RefCell::new(None), float: Cell::new(false) } });
 
 const PAD: f32 = 22.0;
 const HEAD: f32 = 56.0;
@@ -216,20 +376,37 @@ const SEEN: usize = 9;
 impl Card {
     /// Over `owner`; `at`: its top corner on the side where reading ends, or `None` for the middle.
     pub fn open(owner: HWND, title: &str, foot: &str, lines: Vec<CardLine>, at: Option<(i32, i32)>) {
-        Card::lay(owner, title, foot, lines, at, s(436.0), 0, None);
+        Card::lay(owner, title, foot, lines, at.map_or(Spot::Middle, |p| Spot::Under(p.0, p.1)), s(436.0), 0, None);
     }
 
     /// A list to choose one from, `on` being the one that is chosen now. `at`: its top corner where reading ends.
-    pub fn list(owner: HWND, names: &[(String, bool)], at: (i32, i32), wide: i32, pick: impl FnOnce(usize) + 'static) {
+    pub fn list(owner: HWND, names: &[(String, bool)], at: Spot, wide: i32, pick: impl FnOnce(usize) + 'static) {
         let lines: Vec<CardLine> = names.iter().map(|n| CardLine { key: String::new(), words: n.0.clone(), end: if n.1 { "✓" } else { "" }.into(), touch: true }).collect();
         let on = names.iter().position(|n| n.1).unwrap_or(0);
-        Card::lay(owner, "", "", lines, Some(at), wide, on, Some(Box::new(pick)));
+        Card::lay(owner, "", "", lines, at, wide, on, Some(Box::new(pick)));
+    }
+
+    /// A list is open over another program.
+    pub fn floating() -> bool {
+        CARD.with(|c| c.h.get() != 0 && c.float.get())
+    }
+
+    pub fn over() -> bool {
+        Card::floating() && over(CARD.with(|c| c.h.get()) as HWND)
+    }
+
+    pub fn close_floating() {
+        if Card::floating() {
+            Card::close();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lay(owner: HWND, title: &str, foot: &str, lines: Vec<CardLine>, at: Option<(i32, i32)>, wide: i32, on: usize, pick: Option<Pick>) {
+    fn lay(owner: HWND, title: &str, foot: &str, lines: Vec<CardLine>, at: Spot, wide: i32, on: usize, pick: Option<Pick>) {
         Card::close();
         CARD.with(|c| {
+            let float = matches!(at, Spot::Float(..));
+            c.float.set(float);
             c.wide.set(wide);
             c.top.set(on.saturating_sub(SEEN / 2).min(lines.len().saturating_sub(SEEN)));
             *c.pick.borrow_mut() = pick;
@@ -238,7 +415,7 @@ impl Card {
             *c.lines.borrow_mut() = lines;
             c.hot.set(None);
             let all: String = std::iter::once(format!("{title}. ")).chain(c.lines.borrow().iter().map(|l| format!("{} {}. ", l.key, l.words))).chain([foot.to_string()]).collect();
-            let h = win::window("NoxDictation.Card", Some(card_proc), &all, WS_POPUP, WS_EX_LAYERED | WS_EX_TOOLWINDOW, (0, 0, 0, 0), owner);
+            let h = win::window("NoxDictation.Card", Some(card_proc), &all, WS_POPUP, if float { EX } else { WS_EX_LAYERED | WS_EX_TOOLWINDOW }, (0, 0, 0, 0), owner);
             c.h.set(h as usize);
             let (w, hh) = c.size();
             let r = unsafe {
@@ -246,15 +423,22 @@ impl Card {
                 GetWindowRect(owner, &mut r);
                 r
             };
+            let corner = |x: i32| if arabic() { x } else { x - w };
             let place = match at {
-                Some((x, y)) => (if arabic() { x } else { x - w }, y),
-                None => ((r.left + r.right - w) / 2, (r.top + r.bottom - hh) / 2),
+                Spot::Under(x, y) => (corner(x), y),
+                Spot::Over(x, y) => (corner(x), y - hh),
+                Spot::Float(x, y) => (x - w / 2, y - hh),
+                Spot::Middle => ((r.left + r.right - w) / 2, (r.top + r.bottom - hh) / 2),
             };
             c.at.set(place);
             c.draw();
             unsafe {
-                ShowWindow(h, SW_SHOW);
-                SetForegroundWindow(h);
+                if float {
+                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                } else {
+                    ShowWindow(h, SW_SHOW);
+                    SetForegroundWindow(h);
+                }
             }
         });
     }
@@ -378,6 +562,7 @@ unsafe extern "system" fn card_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     let mine = CARD.with(|c| c.h.get() == h as usize);
     if mine {
         match m {
+            WM_MOUSEACTIVATE if CARD.with(|c| c.float.get()) => return MA_NOACTIVATE as LRESULT,
             WM_ACTIVATE if w & 0xFFFF == WA_INACTIVE as usize => {
                 Card::close();
                 return 0;

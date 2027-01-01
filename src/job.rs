@@ -9,8 +9,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 pub enum Ask {
-    /// Somebody begins to speak; perhaps to have it in another language.
-    Wake(Option<Lang>),
+    /// Somebody begins to speak, in a language if that was chosen; perhaps to have it in another.
+    Wake(Option<Lang>, Option<Lang>),
+    /// While hands free hears, its languages were changed.
+    Heard(Option<Lang>, Option<Lang>),
     /// What was said, in which language if that was chosen, and in which it is wanted if not in its own.
     Clip(Vec<i16>, Option<Lang>, Option<Lang>),
     /// Hands free: from here on the microphone's sound comes piece by piece, and each sentence goes out as it is finished.
@@ -76,8 +78,11 @@ fn run(models: &Path, asked: &Receiver<Ask>, tell: &dyn Fn(Told)) {
 /// What comes from the microphone; it goes before a recording that is being written.
 fn said(e: &Engine, free: &mut Option<Free>, a: Ask, tell: &dyn Fn(Told)) {
     match a {
-        Ask::Wake(turn) => {
-            e.wake(turn);
+        Ask::Wake(lang, turn) => e.wake(lang, turn),
+        Ask::Heard(l, t) => {
+            if let Some(f) = free {
+                (f.lang, f.to) = (l, t.filter(|_| f.to.is_some()));
+            }
         }
         Ask::Clip(pcm, l, turn) => tell(Told::Clip(e.clip(&floats(&pcm), l).and_then(|parts| written(e, &parts, turn)))),
         Ask::Free { lang, to, patience } => *free = Some(Free { lang, to, patience: patience * SECOND, pcm: Vec::new(), looked: 0, still: 0 }),

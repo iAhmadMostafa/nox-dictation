@@ -56,33 +56,40 @@ impl Engine {
             .as_ref()
     }
 
-    /// Which language? Another than Arabic only when it is clearly that: Arabic full of English terms is Arabic, and its model
-    /// writes them. Measured: English speech 0.35 and more, an English term said among Arabic 0.04 and less.
+    /// Which language? Arabic and English are weighed against each other, however unsure both are: a short sentence, or one said
+    /// with an accent, leaves most of the weight to languages nobody speaks here. Measured on 35 Arabs speaking English, 1.5 to
+    /// 8 seconds each: 95 of 101 told rightly (67 when it had to be surer), and one of 59 Arabic clips from six countries wrong.
     pub fn spoken(&self, pcm: &[f32]) -> Lang {
-        match self.which().and_then(|m| m.detect(pcm, &self.apart)) {
-            Some((code, sure)) => match Lang::of(code.split('-').next().unwrap_or("")) {
-                Some(l) if l == ENGLISH && sure >= 0.2 || sure >= 0.5 => l,
-                _ => ARABIC,
-            },
-            None => ARABIC,
+        let Some(m) = self.which() else { return ARABIC };
+        let speech = m.speech(pcm).filter(|s| !s.is_empty());
+        let p = m.predict_parallel(speech.as_deref().unwrap_or(pcm), lid::Mode::Fast);
+        let of = |code: &str| m.languages().iter().zip(&p).filter(|l| l.0.split('-').next() == Some(code)).map(|l| *l.1).sum::<f32>();
+        // One that was brought later only when it is clearly that.
+        let other = self.apart.iter().skip(2).map(|c| (*c, of(c))).max_by(|a, b| a.1.total_cmp(&b.1));
+        let (ar, en) = (of("ar"), of("en"));
+        match other {
+            Some((c, sure)) if sure >= 0.5 && sure > ar.max(en) => Lang::of(c).unwrap_or(ARABIC),
+            _ if en >= 2.0 * ar && en >= 0.02 => ENGLISH,
+            _ => ARABIC,
         }
     }
 
     /// Everything that will be wanted, side by side: read one after another from a slow disk, the first words waited.
-    pub fn wake(&self, turn: Option<Lang>) {
+    pub fn wake(&self, lang: Option<Lang>, turn: Option<Lang>) {
+        let first = lang.unwrap_or(ARABIC);
         std::thread::scope(|s| {
             let t = (turn.is_some() && self.turner.get().is_none()).then(|| {
                 let dir = self.dir.clone();
                 s.spawn(move || Turner::load(&dir, threads()))
             });
-            let _ = self.load(ARABIC);
+            let _ = self.load(first);
             self.which();
             if let Some(t) = t {
                 let _ = self.turner.set(t.join().ok().flatten());
             }
         });
-        if let Some((t, to)) = self.turner.get().and_then(Option::as_ref).zip(turn).filter(|t| t.1 != ARABIC) {
-            t.pair(ARABIC, to);
+        if let Some((t, to)) = self.turner.get().and_then(Option::as_ref).zip(turn).filter(|t| t.1 != first) {
+            t.pair(first, to);
         }
     }
 

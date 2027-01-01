@@ -157,6 +157,11 @@ impl Lang {
         &TONGUES[self.0]
     }
 
+    /// As somebody is asked what they speak: its Arabic is not one country's.
+    pub fn spoken(self) -> &'static str {
+        if self == ARABIC { crate::words::t("العربية بلهجاتها", "Arabic, all dialects") } else { self.name() }
+    }
+
     pub fn name(self) -> &'static str {
         if arabic() { self.it().ar } else { self.it().en }
     }

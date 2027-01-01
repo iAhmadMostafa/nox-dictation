@@ -1,11 +1,11 @@
 //! The program: hold the key, speak, let go, and the words are written where you were.
 
 use crate::face::Face;
-use crate::float::{Ball, Notice};
+use crate::float::{Ball, Card, Does, End, Notice, Pair, Spot};
 use crate::hear::Line;
 use crate::job::{self, Ask};
 use crate::keys::{self, Raw, Shield, Trigger};
-use crate::mic::Mic;
+use crate::mic::{self, Mic, Said};
 use crate::orb::State;
 use crate::tongues::{self, ARABIC, Lang};
 use crate::words::t;
@@ -34,6 +34,7 @@ const PASTE: usize = 4;
 const WEEK: usize = 5;
 const NOTE: usize = 6;
 const TYPED: usize = 7;
+const LIST: usize = 8;
 /// Reads from the left up to here. Taken out of what is copied or saved.
 pub const MARK: char = '\u{200E}';
 /// The files of the translation, where packs of languages are counted.
@@ -107,9 +108,16 @@ pub struct App {
     pub face: Face,
     ball: &'static Ball,
     notice: Notice,
+    pair: Pair,
     engine: Sender<Ask>,
-    test: Option<Arc<Vec<i16>>>,
+    test: Option<Said>,
     mic: RefCell<Option<Mic>>,
+    /// What was said while the list of languages was still open: it is written once one is chosen.
+    waits: RefCell<Option<Vec<i16>>>,
+    /// Nothing came in last time that could be a voice.
+    mute: Cell<bool>,
+    /// A microphone that is only being tried, and since when.
+    pub trying: RefCell<Option<(Mic, Instant)>>,
     shield: RefCell<Option<Shield>>,
     pub trigger: Cell<Trigger>,
     /// The key that writes Arabic in English.
@@ -200,12 +208,20 @@ pub fn run(s: Start) {
     let class = if s.pack.is_some() { "NoxDictation.Setup" } else { "NoxDictation.Core" };
     let core = win::window(class, Some(core_proc), kept::NAME, WS_POPUP, WS_EX_TOOLWINDOW, (0, 0, 0, 0), null_mut());
     let post = Post(core as usize);
-    let test = s.test.and_then(|f| std::fs::read(f).ok()).map(|b| Arc::new(b[44.min(b.len())..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()));
+    // Voices in place of microphones: one file, or several with «;» between them.
+    let test = s.test.map(|f| {
+        let one = |f: &str| std::fs::read(f).map(|b| b[44.min(b.len())..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()).unwrap_or_default();
+        Arc::new(f.to_string_lossy().split(';').map(one).collect::<Vec<Vec<i16>>>())
+    });
     let a: &'static App = Box::leak(Box::new(App {
         core,
         face: Face::default(),
         ball: Ball::new(level),
         notice: Notice::new(),
+        pair: Pair::new(),
+        waits: RefCell::new(None),
+        mute: Cell::new(false),
+        trying: RefCell::new(None),
         engine: job::start(tongues::folder(), move |t| post.send(Event::Engine(t))),
         test,
         mic: RefCell::new(None),
@@ -340,6 +356,9 @@ impl App {
 
     fn raw(&self, r: Raw) {
         match r {
+            // On the orb, its capsule or its list: that is not for another program. Anywhere else, the list is only closed.
+            Raw::Mouse if Card::over() || self.ball.over() || self.pair.over() => {}
+            Raw::Mouse if Card::floating() => Card::close_floating(),
             Raw::Mouse if self.held.get() && !self.free.get() && matches!(self.current(), Trigger::Alone(_)) => self.spoil(),
             Raw::Mouse => {}
             Raw::Key(vk, down) if self.choosing.get() => {
@@ -429,7 +448,9 @@ impl App {
         if !self.held.replace(false) {
             return;
         }
-        keys::listen(self.core, true, false);
+        if !Card::floating() {
+            keys::listen(self.core, true, false);
+        }
         if self.sure.get() {
             self.let_go();
             return;
@@ -452,7 +473,7 @@ impl App {
         let to = (note && self.translates()).then(kept::target);
         self.noting.set(note);
         self.target.set(win::front());
-        let _ = self.engine.send(Ask::Wake(to));
+        let _ = self.engine.send(Ask::Wake(kept::lang(), to));
         // Somebody thinking over a note is quiet for longer.
         let _ = self.engine.send(Ask::Free { lang: kept::lang(), to, patience: if note { 60 } else { 8 } });
         let to = self.engine.clone();
@@ -460,6 +481,7 @@ impl App {
         self.free.set(true);
         self.since.set(Instant::now());
         self.timer(HOLD, 30);
+        self.timer(WATCH, 200);
     }
 
     /// The window is on the translation, and its files are here.
@@ -508,7 +530,7 @@ impl App {
         {
             let mut p = self.paper.borrow_mut();
             (p.busy, p.voice) = (false, false);
-            p.note = if words.is_empty() { t("لم يُسمع أي كلام. تحدّث بالقرب من الميكروفون.", "No speech was heard. Move closer to the microphone.") } else { "" }.into();
+            p.note = if !words.is_empty() { "" } else if self.mute.get() { t("الميكروفون لا يلتقط صوتًا. اختر ميكروفونًا آخر من الإعدادات.", "The microphone picks up no sound. Choose another in Settings.") } else { t("لم يُسمع أي كلام. تحدّث بالقرب من الميكروفون.", "No speech was heard. Move closer to the microphone.") }.into();
         }
         if !words.is_empty() {
             self.remember(words);
@@ -621,8 +643,10 @@ impl App {
         }
         self.stop(HOLD);
         if let Some(m) = self.mic.take() {
-            m.stop();
+            self.mute.set(m.stop().1);
         }
+        Card::close_floating();
+        self.stop(WATCH);
         if self.shown.replace(false) {
             self.ball.set(State::Think);
         }
@@ -654,6 +678,8 @@ impl App {
         if let Some(m) = self.mic.take() {
             m.leave();
         }
+        Card::close_floating();
+        self.pair.hide();
         if self.shown.replace(false) {
             self.ball.set(State::Away);
         }
@@ -682,7 +708,7 @@ impl App {
                 self.notice.say(t("ملفات الترجمة غير متوفرة. نزّلها من صفحة «ترجمة».", "Translation files are missing. Get them on the Translate page."), 3600);
                 return;
             }
-            let _ = self.engine.send(Ask::Wake(self.turning.get().then(kept::target)));
+            let _ = self.engine.send(Ask::Wake(kept::lang(), self.turning.get().then(kept::target)));
             *self.mic.borrow_mut() = Some(Mic::open(self.test.clone(), None));
         }
         if ms < 340 {
@@ -708,12 +734,162 @@ impl App {
                 let _ = self.engine.send(Ask::Enough);
             }
             self.leave();
-            self.notice.say(t("لا يوجد ميكروفون متاح. تحقق من إعدادات الصوت في ويندوز.", "No microphone found. Check your Windows sound settings."), 3600);
+            self.no_mic();
         } else if live {
             self.stop(HOLD);
             self.shown.set(true);
             self.notice.hide();
             self.ball.set(State::Hear);
+            self.show_pair();
+        }
+    }
+
+    /// Why nothing can be heard, and a touch on it goes where that is mended.
+    fn no_mic(&self) {
+        if mic::blocked() {
+            self.notice.say_then(t("ويندوز يمنع الوصول إلى الميكروفون. اضغط هنا للسماح به.", "Windows is blocking the microphone. Click here to allow it."), 6000, Does::Allow);
+        } else {
+            self.notice.say_then(t("لا يوجد ميكروفون متاح. اضغط هنا لاختيار ميكروفون.", "No microphone found. Click here to choose one."), 5000, Does::Mics);
+        }
+    }
+
+    pub fn notice_touched(&self, d: Does) {
+        match d {
+            Does::Allow => win::visit("ms-settings:privacy-microphone"),
+            Does::Mics => {
+                self.face.open();
+                self.face.mics();
+            }
+            Does::Nothing => {}
+        }
+    }
+
+    // ---- The languages, from the orb ----
+
+    /// The capsule over the orb: only while what is said is wanted in another language, and not over the program's own window.
+    fn show_pair(&self) {
+        if self.turning.get() && !self.free.get() && self.ball.hears() {
+            let from = kept::lang().map_or(t("تلقائي", "Automatic"), Lang::name);
+            self.pair.show(from, kept::target().name(), self.ball.top());
+        } else {
+            self.pair.hide();
+        }
+    }
+
+    pub fn orb_touched(&self) {
+        if !self.ball.hears() {
+            return;
+        }
+        if self.noting.get() {
+            // In the window the orb ends what it began.
+            self.enough();
+        } else if Card::floating() {
+            Card::close_floating();
+        } else {
+            self.ask(End::From);
+        }
+    }
+
+    pub fn pair_touched(&self, x: i32) {
+        let end = self.pair.end(x);
+        if Card::floating() {
+            Card::close_floating();
+        } else if end == End::Swap {
+            let (from, to) = (kept::lang(), kept::target());
+            let was = from.unwrap_or(if to == ARABIC { tongues::ENGLISH } else { ARABIC });
+            let back = from.is_some().then_some(to).filter(|l| tongues::ready().contains(l));
+            if was != to && turn::all().any(|l| l == was) && turn::here(back, was) {
+                kept::set_lang(back);
+                kept::set_target(was);
+                self.changed();
+            }
+        } else {
+            self.ask(end);
+        }
+    }
+
+    /// A list over the orb, while somebody speaks: what is chosen holds for what is being said now, too.
+    fn ask(&self, end: End) {
+        let (from, to, turns) = (kept::lang(), kept::target(), self.turning.get() && !self.free.get());
+        let at = self.pair.top().unwrap_or_else(|| self.ball.top());
+        let at = Spot::Float(at.0, at.1 - crate::paint::s(8.0));
+        let more = (t("لغات أخرى…", "More languages…").to_string(), false);
+        keys::listen(self.core, true, true);
+        if end == End::To {
+            let all: Vec<Lang> = turn::all().filter(|&l| turn::here(from, l)).collect();
+            let mut names: Vec<_> = all.iter().map(|&l| (l.name().to_string(), l == to)).collect();
+            names.push(more);
+            Card::list(null_mut(), &names, at, crate::paint::s(220.0), move |i| match all.get(i) {
+                Some(&l) => app().wants(l),
+                None => app().elsewhere(true),
+            });
+        } else {
+            // Beside a translation, only those it can be made from.
+            let all: Vec<Lang> = tongues::ready().into_iter().filter(|&l| !turns || l == to || turn::here(Some(l), to)).collect();
+            let mut names = vec![(t("اكتشاف اللغة تلقائيًا", "Detect automatically").to_string(), from.is_none())];
+            names.extend(all.iter().map(|&l| (l.spoken().to_string(), from == Some(l))));
+            names.push(more);
+            Card::list(null_mut(), &names, at, crate::paint::s(240.0), move |i| match i.checked_sub(1).map(|i| all.get(i)) {
+                None => app().hears(None),
+                Some(Some(&l)) => app().hears(Some(l)),
+                Some(None) => app().elsewhere(false),
+            });
+        }
+    }
+
+    /// The language somebody speaks; `None` is told from the voice. It is never also the one that is wanted.
+    pub fn hears(&self, l: Option<Lang>) {
+        let to = kept::target();
+        kept::set_lang(l);
+        if l == Some(to) {
+            kept::set_target(if to == ARABIC { tongues::ENGLISH } else { ARABIC });
+        }
+        self.changed();
+    }
+
+    /// The language that is written; what is spoken is then told from the voice, if it was the same.
+    pub fn wants(&self, l: Lang) {
+        kept::set_target(l);
+        if kept::lang() == Some(l) {
+            kept::set_lang(None);
+        }
+        self.changed();
+    }
+
+    /// The languages were changed: what hears now is told, and everything that shows them.
+    pub fn changed(&self) {
+        if self.free.get() {
+            let _ = self.engine.send(Ask::Heard(kept::lang(), Some(kept::target())));
+        }
+        self.show_pair();
+        self.turn();
+        self.face.refresh();
+    }
+
+    /// More languages are brought in the window; what was being said is given up.
+    fn elsewhere(&self, turning: bool) {
+        self.waits.take();
+        if self.free.get() {
+            self.free_over();
+        } else {
+            self.spoil();
+        }
+        self.face.open();
+        if turning {
+            self.switch(true);
+            self.face.main();
+        } else {
+            self.face.tongue_page();
+        }
+    }
+
+    /// A microphone is tried: it is heard for a while, and nothing of it is kept.
+    pub fn try_mic(&self, on: bool) {
+        if let Some((m, _)) = self.trying.take() {
+            m.leave();
+        }
+        if on {
+            *self.trying.borrow_mut() = Some((Mic::open(self.test.clone(), Some(Box::new(|_| {}))), Instant::now()));
         }
     }
 
@@ -735,13 +911,32 @@ impl App {
         self.sure.set(false);
         self.shown.set(false);
         let Some(m) = self.mic.take() else { return };
-        let pcm = m.stop();
+        let (pcm, mute) = m.stop();
+        self.mute.set(mute);
+        self.pair.hide();
         if pcm.len() < 7200 {
+            Card::close_floating();
             self.ball.set(State::Away);
             return;
         }
         self.ball.set(State::Think);
-        let _ = self.engine.send(Ask::Clip(pcm, kept::lang(), self.wanted.get().then(kept::target)));
+        *self.waits.borrow_mut() = Some(pcm);
+        self.since.set(Instant::now());
+        self.chosen_now();
+    }
+
+    /// What was said goes to the engine, once no list of languages is open over it.
+    fn chosen_now(&self) {
+        if Card::floating() && self.since.get().elapsed() < Duration::from_secs(8) {
+            self.timer(LIST, 60);
+            return;
+        }
+        self.stop(LIST);
+        Card::close_floating();
+        keys::listen(self.core, true, false);
+        if let Some(pcm) = self.waits.take() {
+            let _ = self.engine.send(Ask::Clip(pcm, kept::lang(), self.wanted.get().then(kept::target)));
+        }
     }
 
     // ---- The words ----
@@ -749,6 +944,14 @@ impl App {
     fn heard(&self, r: Result<String, String>, more: bool) {
         match r {
             Err(_) => self.fail(t("تعذّرت كتابة الكلام. أعد المحاولة.", "Something went wrong. Try again."), 3200),
+            Ok(s) if s.trim().is_empty() && self.mute.get() && !self.shown.get() => {
+                self.ball.set(State::Away);
+                if mic::blocked() {
+                    self.no_mic();
+                } else {
+                    self.notice.say_then(t("الميكروفون لا يلتقط صوتًا. اضغط هنا لاختيار آخر.", "The microphone picks up no sound. Click here to choose another."), 5000, Does::Mics);
+                }
+            }
             Ok(s) if s.trim().is_empty() => self.fail(t("لم يُسمع أي كلام.", "No speech was heard."), 1800),
             Ok(s) => {
                 let s = s.trim().to_string();
@@ -1171,6 +1374,14 @@ unsafe extern "system" fn core_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                         p.note = format!("{} · {}:{:02}", t("يجري الاستماع", "Listening"), n / 60, n % 60);
                     }
                     a.face.refresh();
+                }
+            }
+            LIST => a.chosen_now(),
+            WATCH if a.free.get() => {
+                // The one microphone that was chosen was pulled out.
+                if a.mic.borrow().as_ref().is_some_and(|m| m.failed()) && a.shown.get() {
+                    a.enough();
+                    a.no_mic();
                 }
             }
             WATCH => {

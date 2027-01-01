@@ -10,9 +10,11 @@ On your own Windows computer. No account, no internet, nothing sent anywhere.</p
 ## What it does
 
 - **Writes what you say, anywhere.** Hold the left Alt in any program, speak, and let go. The sentence is pasted at your cursor, and copied too.
-- **Understands Egyptian Arabic and English.** It tells which one you are speaking, and writes the English terms people say in the middle of Arabic.
+- **Understands Arabic, in its dialects, and English.** It tells which one you are speaking, and writes the English terms people say in the middle of Arabic.
 - **Translate.** Two boxes: what you say or type, and under it the same in another language, among 42. Or hold the right Ctrl in any program, and what you say is written translated. A language's files are brought once (45 MB for Arabic to English) and then work with no internet. It gets simple sentences right and stumbles on slang, so read it before you send it.
 - **Notes in its own window.** Press the orb, speak, and the sentences appear as you finish them, to mend, copy or save.
+- **The right microphone.** It listens to the one that hears you, even when Windows prefers another. Or choose one in the settings, and try it there.
+- **Change the language while you speak.** Click the orb and choose. Beside a translation, a capsule above it says from which language to which; click either side, or the arrow to swap them.
 - **Hands free.** Tap the key twice and speak: each sentence is written when you finish it, in its own language. One tap ends it, or eight quiet seconds.
 - **Your own words.** List names and terms, and it writes them your way: `فارماكولوجي = Pharmacology`.
 - **Writes recordings.** Drop a voice note, a lecture or a video on its window: mp3, m4a, wav, ogg, opus, flac, wma, mp4, webm and more. Save the words as text, or as subtitles (SRT) with their times.
@@ -51,7 +53,7 @@ It installs for you alone and needs no administrator. To take it off: Settings, 
 ## Good to know
 
 - It can hear a word wrong, as any dictation can: read what matters before you send it.
-- Arabic is tuned for Egyptian speech. Other dialects work less well.
+- It writes Arabic as it is spoken in each country. Tried on speech from six: best for Egypt and Jordan, weakest for Morocco, the Emirates and Yemen.
 - Switch between Arabic and English from one sentence to the next, and each is written in its own letters. An English word inside an Arabic sentence is written in Arabic letters, unless it is in your own list.
 - In a program that runs as administrator, Windows does not let other programs see the key.
 - Something wrong? [Tell me here](https://github.com/iAhmadMostafa/nox-dictation/issues).
