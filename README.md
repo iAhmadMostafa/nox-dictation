@@ -4,12 +4,7 @@
 
 <p align="center">Windows 10 or 11, about 70 MB, free · <a href="CHANGELOG.md">What’s new</a> · <a href="README.ar.md">العربية</a></p>
 
-<p align="center">
-<img src="docs/page/card-dictate.webp" width="410" alt="Dictate: hold a key in any program and speak. Let go, and it is written there.">
-<img src="docs/page/card-translate.webp" width="410" alt="Translate: speak in one language, and it is written in another. 42 to choose from.">
-<img src="docs/page/card-files.webp" width="410" alt="Files: drop in a voice note, a lecture or a video. Get the text, or subtitles.">
-<img src="docs/page/card-private.webp" width="410" alt="Private: your voice becomes words on your own computer. It is never sent or saved.">
-</p>
+<p align="center"><picture><source media="(max-width: 600px)" srcset="docs/page/cards-phone.webp"><img src="docs/page/cards.webp" width="100%" alt="Dictate: hold a key in any program and speak. Let go, and it is written there. Translate: speak in one language, and it is written in another. 42 to choose from. Files: drop in a voice note, a lecture or a video. Get the text, or subtitles. Private: your voice becomes words on your own computer. It is never sent or saved."></picture></p>
 
 ## Start in a minute
 
